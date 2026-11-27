@@ -1,0 +1,6 @@
+{
+  "name": "MERCEARIA POS",
+  "description": "Sistema offline-first de gestão comercial para mercearias em Moçambique: vendas POS, stock, caixa, fiado, compras, despesas, relatórios e backups.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}
