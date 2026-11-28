@@ -2,30 +2,32 @@ import 'fake-indexeddb/auto';
 import {afterAll, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import type {AddressInfo} from 'node:net';
 import * as OTPAuth from 'otpauth';
+import {canAccessRoute} from '../app/routes';
 import {db, DEFAULT_TENANT_ID} from '../database/db';
 import {createApiApp} from '../server/app';
-import {setupInitialOwner} from '../services/authentication.service';
+import {createUserAccount, setupInitialOwner} from '../services/authentication.service';
 import {
   buildBackupZipBlob,
   runScheduledBackupCheck,
   validateUploadedBackupBuffer,
 } from '../services/backup.service';
 import {openCashSession} from '../services/cash.service';
-import {evaluateLicense} from '../services/license.service';
+import {evaluateLicense, normalizeClientPlan, PLAN_CATALOG} from '../services/license.service';
 import {applyReleaseUpdate, rollbackReleaseUpdate} from '../services/release.service';
-import {createProduct} from '../services/stock.service';
+import {generateFinancialReport} from '../services/reports.service';
+import {adjustStock, createProduct} from '../services/stock.service';
 import {
   applyRemoteOperationsLocally,
   registerDeviceWithServer,
   runIncrementalSync,
 } from '../services/sync.service';
-import {createLocalTenant, ensureTenantSetup, setActiveTenantId} from '../services/tenant.service';
+import {ensureTenantSetup, setActiveTenantId} from '../services/tenant.service';
 import {
   CreditStatus,
-  PaymentMethod,
   ProductUnit,
   StockMovementType,
   SyncStatus,
+  UserRole,
 } from '../types/enums';
 import {generateUUID} from '../utils/identifiers';
 
@@ -35,7 +37,7 @@ async function resetIndexedDb() {
   await ensureTenantSetup(DEFAULT_TENANT_ID);
 }
 
-describe('MERCEARIA POS Platform — Fases 3 a 8 (Supabase Backend, Sync, ZIP, TOTP, Licenças & Canais)', () => {
+describe('MERCEARIA POS Platform — Fases 3 a 8 + Segurança Multi-Tenant, RBAC & Notificações', () => {
   let server: ReturnType<ReturnType<typeof createApiApp>['listen']>;
   let baseUrl = '';
 
@@ -296,7 +298,25 @@ describe('MERCEARIA POS Platform — Fases 3 a 8 (Supabase Backend, Sync, ZIP, T
     expect(okLogin.ok).toBe(true);
     const {token: adminToken} = (await okLogin.json()) as {token: string};
 
-    // 3. Request support session -> Owner approves -> Owner revokes
+    // Enroll an authorized device for DEFAULT_TENANT_ID using adminToken
+    const devRegRes = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        tenantId: DEFAULT_TENANT_ID,
+        deviceName: 'Caixa Suporte',
+        deviceFingerprint: 'FP-SUPPORT-01',
+        platform: 'Web',
+        appVersion: '3.0.0',
+      }),
+    });
+    expect(devRegRes.ok).toBe(true);
+    const {deviceToken} = (await devRegRes.json()) as {deviceToken: string};
+
+    // 3. Request support session -> Owner device approves -> Owner device revokes
     const supReq = await apiFetch('/api/admin/support-sessions/request', {
       method: 'POST',
       headers: {
@@ -316,18 +336,28 @@ describe('MERCEARIA POS Platform — Fases 3 a 8 (Supabase Backend, Sync, ZIP, T
 
     const appRes = await apiFetch(`/api/support-sessions/${session.id}/approve`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-id': DEFAULT_TENANT_ID,
+        'x-device-token': deviceToken,
+      },
       body: JSON.stringify({
         approvedByUserId: owner.id,
         approvedByName: owner.name,
       }),
     });
+    expect(appRes.ok).toBe(true);
     const approvedData = (await appRes.json()) as {session: {status: string}};
     expect(approvedData.session.status).toBe('APPROVED');
 
     const revRes = await apiFetch(`/api/support-sessions/${session.id}/revoke`, {
       method: 'POST',
+      headers: {
+        'x-tenant-id': DEFAULT_TENANT_ID,
+        'x-device-token': deviceToken,
+      },
     });
+    expect(revRes.ok).toBe(true);
     const revokedData = (await revRes.json()) as {session: {status: string}};
     expect(revokedData.session.status).toBe('REVOKED');
 
@@ -352,7 +382,9 @@ describe('MERCEARIA POS Platform — Fases 3 a 8 (Supabase Backend, Sync, ZIP, T
       plan: 'PRO',
       status: 'EXPIRED',
       maxDevices: 3,
-      maxUsers: 10,
+      maxUsers: 12,
+      maxProducts: 5000,
+      storageMb: 2048,
       offlineGraceDays: 14,
       issuedAt: verifiedTwoDaysAgo,
       expiresAt: expiredYesterday,
@@ -364,4 +396,243 @@ describe('MERCEARIA POS Platform — Fases 3 a 8 (Supabase Backend, Sync, ZIP, T
     expect(evalGrace.operationalAllowed).toBe(true);
     expect(evalGrace.graceDaysRemaining).toBe(12);
   });
+
+  it('SEGURANÇA MULTI-TENANT — bloqueia pedidos sem autenticação ou entre empresas distintas e protege registo de novos dispositivos', async () => {
+    const tenantA = 'MERC_ISO_A';
+    const tenantB = 'MERC_ISO_B';
+
+    // Bootstrap first device on Tenant A and Tenant B
+    const regARes = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        tenantId: tenantA,
+        deviceName: 'Caixa A1',
+        deviceFingerprint: 'FP-ISO-A1',
+        commercialName: 'Mercearia Alpha',
+      }),
+    });
+    expect(regARes.ok).toBe(true);
+    const regA = (await regARes.json()) as {device: {id: string}; deviceToken: string};
+
+    const regBRes = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        tenantId: tenantB,
+        deviceName: 'Caixa B1',
+        deviceFingerprint: 'FP-ISO-B1',
+        commercialName: 'Mercearia Beta',
+      }),
+    });
+    expect(regBRes.ok).toBe(true);
+    const regB = (await regBRes.json()) as {device: {id: string}; deviceToken: string};
+
+    // 1. Unauthenticated read on devices/backups fails with 401
+    const unauthDevices = await apiFetch(`/api/devices?tenantId=${tenantA}`);
+    expect(unauthDevices.status).toBe(401);
+
+    const unauthBackups = await apiFetch(`/api/backups?tenantId=${tenantA}`);
+    expect(unauthBackups.status).toBe(401);
+
+    // 2. Cross-tenant attack: Tenant B token attempting to inspect or revoke Tenant A
+    const crossList = await apiFetch(`/api/devices?tenantId=${tenantA}`, {
+      headers: {
+        'x-tenant-id': tenantB,
+        'x-device-token': regB.deviceToken,
+      },
+    });
+    expect(crossList.status).toBe(403);
+
+    const crossListSpoofHeader = await apiFetch(`/api/devices?tenantId=${tenantA}`, {
+      headers: {
+        'x-tenant-id': tenantA,
+        'x-device-token': regB.deviceToken,
+      },
+    });
+    expect(crossListSpoofHeader.status).toBe(401);
+
+    const crossRevoke = await apiFetch(`/api/devices/${regA.device.id}/revoke`, {
+      method: 'POST',
+      headers: {
+        'x-tenant-id': tenantA,
+        'x-device-token': regB.deviceToken,
+      },
+    });
+    expect(crossRevoke.status).toBe(401);
+
+    // 3. Second device enrollment on Tenant A blocked without existing active device token
+    const unauthSecondDev = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        tenantId: tenantA,
+        deviceName: 'Caixa A2 Não Autorizada',
+        deviceFingerprint: 'FP-ISO-A2',
+      }),
+    });
+    expect(unauthSecondDev.status).toBe(401);
+
+    // 4. Second device enrollment succeeds when authorized by Tenant A's active device
+    const authSecondDev = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-id': tenantA,
+        'x-device-token': regA.deviceToken,
+      },
+      body: JSON.stringify({
+        tenantId: tenantA,
+        deviceName: 'Caixa A2 Autorizada',
+        deviceFingerprint: 'FP-ISO-A2-OK',
+      }),
+    });
+    expect(authSecondDev.ok).toBe(true);
+  });
+
+  it('RBAC CONFIGURÁVEL — aplica perfis PROPRIETARIA, GESTOR, SUPERVISOR, CAIXA, ARMAZEM e VENDEDOR com permissões granulares', async () => {
+    const owner = await setupInitialOwner('Dona Mariana', '1122', DEFAULT_TENANT_ID);
+    const cat = (await db.categories.toArray())[0];
+
+    const gestor = await createUserAccount(owner, {
+      name: 'Carlos Gestor',
+      role: UserRole.GESTOR,
+      pin: '2233',
+    });
+    const armazem = await createUserAccount(owner, {
+      name: 'Bento Armazém',
+      role: UserRole.ARMAZEM,
+      pin: '3344',
+    });
+    const caixa = await createUserAccount(owner, {
+      name: 'Rosa Caixa',
+      role: UserRole.CAIXA,
+      pin: '4455',
+    });
+
+    // Route access checks
+    expect(canAccessRoute(gestor, 'reports')).toBe(true);
+    expect(canAccessRoute(gestor, 'settings')).toBe(false); // Owner-only settings
+    expect(canAccessRoute(armazem, 'inventory')).toBe(true);
+    expect(canAccessRoute(armazem, 'reports')).toBe(false);
+    expect(canAccessRoute(armazem, 'sales')).toBe(false);
+    expect(canAccessRoute(caixa, 'sales')).toBe(true);
+    expect(canAccessRoute(caixa, 'cash')).toBe(true);
+    expect(canAccessRoute(caixa, 'inventory')).toBe(false);
+
+    // Service-level enforcement
+    const prod = await createProduct(armazem, {
+      name: 'Farinha Milho 5kg',
+      internalCode: 'FAR-5',
+      categoryId: cat.id,
+      unit: ProductUnit.KG,
+      costPriceCents: 21000,
+      salePriceCents: 26500,
+      quantity: 10,
+      minStock: 2,
+    });
+    expect(prod.name).toBe('Farinha Milho 5kg');
+
+    await adjustStock(armazem, {
+      productId: prod.id,
+      type: StockMovementType.AJUSTE_POSITIVO,
+      quantity: 5,
+      reason: 'Contagem física',
+    });
+    const updatedProd = await db.products.get(prod.id);
+    expect(updatedProd?.quantity).toBe(15);
+
+    // ARMAZEM cannot generate financial reports, GESTOR can
+    await expect(
+      generateFinancialReport(armazem, {startDate: '2026-01-01', endDate: '2026-12-31'})
+    ).rejects.toThrow(/Sem permissão/);
+
+    const gestorReport = await generateFinancialReport(gestor, {
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+    });
+    expect(gestorReport.salesSummary).toBeDefined();
+
+    // CAIXA cannot create products
+    await expect(
+      createProduct(caixa, {
+        name: 'Produto Bloqueado',
+        internalCode: 'BLK-1',
+        categoryId: cat.id,
+        unit: ProductUnit.UNIDADE,
+        costPriceCents: 1000,
+        salePriceCents: 1500,
+        quantity: 5,
+        minStock: 1,
+      })
+    ).rejects.toThrow(/Sem permissão/);
+  });
+
+  it('PLANOS & NOTIFICAÇÕES EMAIL — suporta FREE, BASIC, PRO, PREMIUM e reporta estado real do SMTP', async () => {
+    expect(PLAN_CATALOG.FREE.maxProducts).toBe(150);
+    expect(PLAN_CATALOG.BASIC.maxUsers).toBe(4);
+    expect(PLAN_CATALOG.PRO.maxDevices).toBe(3);
+    expect(PLAN_CATALOG.PREMIUM.storageMb).toBe(10240);
+    expect(normalizeClientPlan('BUSINESS')).toBe('PREMIUM');
+
+    const notifTenant = 'MERC_NOTIF_01';
+    const regRes = await apiFetch('/api/devices/register', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        tenantId: notifTenant,
+        deviceName: 'Caixa Notif',
+        deviceFingerprint: 'FP-NOTIF-01',
+        commercialName: 'Mercearia Alertas',
+      }),
+    });
+    expect(regRes.ok).toBe(true);
+    const {deviceToken} = (await regRes.json()) as {deviceToken: string};
+
+    const savePrefsRes = await apiFetch('/api/notifications/settings', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-id': notifTenant,
+        'x-device-token': deviceToken,
+      },
+      body: JSON.stringify({
+        recipients: ['dona@mercearia.co.mz'],
+        events: {
+          backup_completed: true,
+          backup_failed: true,
+          sync_failed: true,
+          low_stock: true,
+          daily_summary: false,
+          cash_close: true,
+          new_device: true,
+          suspicious_access: true,
+          account_suspended: true,
+          subscription_expiring: true,
+        },
+      }),
+    });
+    expect(savePrefsRes.ok).toBe(true);
+
+    const dispatchRes = await apiFetch('/api/notifications/dispatch', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-id': notifTenant,
+        'x-device-token': deviceToken,
+      },
+      body: JSON.stringify({
+        eventType: 'manual_test',
+        subject: 'Teste de alerta real',
+        message: 'Verificação de envio SMTP sem simulação enganosa.',
+      }),
+    });
+    expect(dispatchRes.ok).toBe(true);
+    const dispatched = (await dispatchRes.json()) as {alert: {status: string}};
+    // In CI/test without SMTP_* env vars configured, must transparently report SMTP_NAO_CONFIGURADO
+    if (!process.env.SMTP_HOST) {
+      expect(dispatched.alert.status).toBe('SMTP_NAO_CONFIGURADO');
+    }
+  });
 });
+

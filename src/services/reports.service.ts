@@ -66,8 +66,8 @@ export async function generateFinancialReport(
   actor: User,
   range: DateRange
 ): Promise<FullReportData> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode consultar relatórios financeiros.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canViewReports) {
+    throw new Error('Sem permissão para consultar relatórios financeiros.');
   }
 
   const tenantId = resolveTenantId(actor);

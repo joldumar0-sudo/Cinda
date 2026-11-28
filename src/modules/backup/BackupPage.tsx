@@ -30,6 +30,7 @@ import {
   type BackupEnvelope,
   type BackupSummaryPreview,
 } from '../../services/backup.service';
+import {getTenantDeviceHeaders} from '../../services/sync.service';
 import type {
   BackupRecordType,
   LocalBackupPolicy,
@@ -101,8 +102,13 @@ export function BackupPage({user, settings, onAfterRestore}: BackupPageProps) {
     getLocalBackupPolicy(tenantId).then((p) => {
       if (active) setPolicy(p);
     });
-    fetch(`/api/backups?tenantId=${encodeURIComponent(tenantId)}`)
-      .then((r) => (r.ok ? r.json() : {backups: []}))
+    getTenantDeviceHeaders(tenantId)
+      .then((headers) => {
+        if (!headers['x-device-token']) return {backups: []};
+        return fetch(`/api/backups?tenantId=${encodeURIComponent(tenantId)}`, {headers}).then((r) =>
+          r.ok ? r.json() : {backups: []}
+        );
+      })
       .then((d: {backups?: any[]}) => {
         if (active) setCloudBackups(d.backups || []);
       })
@@ -122,7 +128,8 @@ export function BackupPage({user, settings, onAfterRestore}: BackupPageProps) {
       const record = await createLocalBackupSnapshot('MANUAL', user, tenantId);
       const uploaded = await uploadBackupToCloud(record, tenantId).catch(() => false);
       if (uploaded) {
-        const res = await fetch(`/api/backups?tenantId=${encodeURIComponent(tenantId)}`);
+        const headers = await getTenantDeviceHeaders(tenantId);
+        const res = await fetch(`/api/backups?tenantId=${encodeURIComponent(tenantId)}`, {headers});
         if (res.ok) {
           const data = (await res.json()) as {backups?: any[]};
           setCloudBackups(data.backups || []);
@@ -290,26 +297,31 @@ export function BackupPage({user, settings, onAfterRestore}: BackupPageProps) {
     }
     setSendingTestAlert(true);
     try {
+      const headers = await getTenantDeviceHeaders(tenantId);
+      if (!headers['x-device-token']) {
+        throw new Error('Registe primeiro este dispositivo em Configurações para enviar alertas pela nuvem.');
+      }
       const res = await fetch('/api/backups/email-alert', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', ...headers},
         body: JSON.stringify({
           tenantId,
           recipient: policy.notifyEmail.trim(),
-          subject: `[MERCEARIA POS · ${tenantId}] Teste de Alerta de Backup`,
+          subject: `[MERCEARIA PRO POS · ${tenantId}] Teste de Alerta de Backup`,
           message: `Alerta de verificação da empresa ${settings.storeName} (${tenantId}). Backups locais e agenda activos.`,
         }),
       });
-      const data = (await res.json()) as {alert?: {status: string}; error?: string};
+      const data = (await res.json()) as {alert?: {status: string; errorMessage?: string}; error?: string};
       if (!res.ok) {
         throw new Error(data.error || 'Falha ao enviar alerta.');
       }
-      showToast(
-        data.alert?.status === 'ENVIADO_SMTP'
-          ? 'Email de teste enviado via SMTP.'
-          : 'Alerta registado no servidor (configure SMTP_* nas variáveis de ambiente para envio externo).',
-        'success'
-      );
+      if (data.alert?.status === 'ENVIADO_SMTP') {
+        showToast('Email de teste enviado via SMTP.', 'success');
+      } else if (data.alert?.status === 'SMTP_NAO_CONFIGURADO') {
+        showToast('SMTP não configurado no servidor. Configure SMTP_HOST, SMTP_USER e SMTP_PASS.', 'info');
+      } else {
+        showToast(data.alert?.errorMessage || 'Falha ao enviar email SMTP.', 'error');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao enviar teste.', 'error');
     } finally {

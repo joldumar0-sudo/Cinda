@@ -42,7 +42,42 @@ export const APP_ROUTES: RouteMeta[] = [
 
 export function canAccessRoute(user: User, route: AppRoute): boolean {
   if (user.role === UserRole.PROPRIETARIA) return true;
-  if (route === 'sales' || route === 'products') return true;
-  if (route === 'cash' && user.permissions.canOpenCash) return true;
-  return false;
+  const p = user.permissions;
+
+  switch (route) {
+    case 'dashboard':
+      return user.role === UserRole.GESTOR || user.role === UserRole.SUPERVISOR;
+    case 'sales':
+      return p.canSell !== false;
+    case 'products':
+      return (
+        p.canManageProducts === true ||
+        p.canManageStock === true ||
+        user.role === UserRole.VENDEDOR ||
+        user.role === UserRole.CAIXA ||
+        user.role === UserRole.GESTOR ||
+        user.role === UserRole.ARMAZEM ||
+        user.role === UserRole.SUPERVISOR
+      );
+    case 'cash':
+      return Boolean(p.canOpenCash);
+    case 'inventory':
+      return Boolean(p.canManageStock);
+    case 'customers':
+    case 'credit':
+      return Boolean(p.canManageCustomersCredit);
+    case 'suppliers':
+    case 'purchases':
+      return Boolean(p.canManageSuppliersPurchases);
+    case 'expenses':
+      return Boolean(p.canManageExpenses);
+    case 'reports':
+      return Boolean(p.canViewReports);
+    case 'backup':
+    case 'audit':
+    case 'settings':
+      return false;
+    default:
+      return false;
+  }
 }

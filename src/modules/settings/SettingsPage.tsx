@@ -22,6 +22,8 @@ import {logAudit} from '../../services/audit.service';
 import {
   createUserAccount,
   DEFAULT_SELLER_PERMISSIONS,
+  ROLE_LABELS,
+  ROLE_PERMISSION_PRESETS,
   updateUserPermissionsAndStatus,
   updateUserPin,
 } from '../../services/authentication.service';
@@ -295,7 +297,7 @@ export function SettingsPage({
         role: newUserRole,
         pin: parsedPin.data,
         permissions:
-          newUserRole === UserRole.VENDEDOR ? newSellerPerms : undefined,
+          newUserRole !== UserRole.PROPRIETARIA ? newSellerPerms : undefined,
       });
       showToast('Utilizador criado com sucesso.', 'success');
       setNewUserOpen(false);
@@ -834,13 +836,13 @@ export function SettingsPage({
                 <p className="text-sm font-semibold text-slate-900">
                   {u.name} ·{' '}
                   <span className="text-emerald-700">
-                    {u.role === UserRole.PROPRIETARIA ? 'Proprietária' : 'Vendedor(a)'}
+                    {ROLE_LABELS[u.role] || u.role}
                   </span>
                 </p>
                 <p className="text-xs text-slate-500">
                   Estado: {u.active ? 'Activo' : 'Inactivo'}
-                  {u.role === UserRole.VENDEDOR &&
-                    ` · Desconto: ${u.permissions.canApplyDiscount ? 'Sim' : 'Não'} · Abrir caixa: ${u.permissions.canOpenCash ? 'Sim' : 'Não'}`}
+                  {u.role !== UserRole.PROPRIETARIA &&
+                    ` · Caixa: ${u.permissions.canOpenCash ? 'Sim' : 'Não'} · Stock: ${u.permissions.canManageStock ? 'Sim' : 'Não'} · Relatórios: ${u.permissions.canViewReports ? 'Sim' : 'Não'}`}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -1101,10 +1103,18 @@ export function SettingsPage({
               </label>
               <select
                 value={newUserRole}
-                onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                onChange={(e) => {
+                  const nextRole = e.target.value as UserRole;
+                  setNewUserRole(nextRole);
+                  setNewSellerPerms({...ROLE_PERMISSION_PRESETS[nextRole]});
+                }}
                 className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
               >
                 <option value={UserRole.VENDEDOR}>Vendedor(a)</option>
+                <option value={UserRole.CAIXA}>Caixa</option>
+                <option value={UserRole.ARMAZEM}>Armazém</option>
+                <option value={UserRole.SUPERVISOR}>Supervisor(a)</option>
+                <option value={UserRole.GESTOR}>Gestor(a)</option>
                 <option value={UserRole.PROPRIETARIA}>Proprietária</option>
               </select>
             </div>
@@ -1124,63 +1134,110 @@ export function SettingsPage({
             </div>
           </div>
 
-          {newUserRole === UserRole.VENDEDOR && (
+          {newUserRole !== UserRole.PROPRIETARIA && (
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2 text-xs">
               <p className="font-semibold text-slate-800">
-                Permissões do(a) Vendedor(a)
+                Permissões ({ROLE_LABELS[newUserRole]})
               </p>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newSellerPerms.canApplyDiscount}
-                  onChange={(e) =>
-                    setNewSellerPerms((p) => ({
-                      ...p,
-                      canApplyDiscount: e.target.checked,
-                    }))
-                  }
-                />
-                <span>Pode aplicar descontos sem pedir PIN da Proprietária</span>
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newSellerPerms.canOpenCash}
-                  onChange={(e) =>
-                    setNewSellerPerms((p) => ({
-                      ...p,
-                      canOpenCash: e.target.checked,
-                    }))
-                  }
-                />
-                <span>Pode abrir e fechar o caixa diário</span>
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newSellerPerms.canCreateCustomerOnSale}
-                  onChange={(e) =>
-                    setNewSellerPerms((p) => ({
-                      ...p,
-                      canCreateCustomerOnSale: e.target.checked,
-                    }))
-                  }
-                />
-                <span>Pode registar novos clientes durante uma venda</span>
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newSellerPerms.canViewOwnSales}
-                  onChange={(e) =>
-                    setNewSellerPerms((p) => ({
-                      ...p,
-                      canViewOwnSales: e.target.checked,
-                    }))
-                  }
-                />
-                <span>Pode consultar as suas próprias vendas</span>
-              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={newSellerPerms.canSell}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canSell: e.target.checked}))
+                    }
+                  />
+                  <span>Efectuar vendas no POS</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={newSellerPerms.canApplyDiscount}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canApplyDiscount: e.target.checked}))
+                    }
+                  />
+                  <span>Aplicar descontos sem PIN</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={newSellerPerms.canOpenCash}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canOpenCash: e.target.checked}))
+                    }
+                  />
+                  <span>Abrir / fechar caixa</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canManageProducts)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canManageProducts: e.target.checked}))
+                    }
+                  />
+                  <span>Gerir produtos e preços</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canManageStock)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canManageStock: e.target.checked}))
+                    }
+                  />
+                  <span>Ajustar e controlar stock</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canManageCustomersCredit)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({
+                        ...p,
+                        canManageCustomersCredit: e.target.checked,
+                        canCreateCustomerOnSale: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Gerir clientes e fiado</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canManageSuppliersPurchases)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({
+                        ...p,
+                        canManageSuppliersPurchases: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Fornecedores e compras</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canManageExpenses)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canManageExpenses: e.target.checked}))
+                    }
+                  />
+                  <span>Registar despesas</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newSellerPerms.canViewReports)}
+                    onChange={(e) =>
+                      setNewSellerPerms((p) => ({...p, canViewReports: e.target.checked}))
+                    }
+                  />
+                  <span>Consultar relatórios</span>
+                </label>
+              </div>
             </div>
           )}
 

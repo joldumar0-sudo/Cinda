@@ -17,19 +17,6 @@ RETURNS TEXT
 LANGUAGE SQL
 STABLE
 AS $$
-  SELECT NULLIF(current_setting('app.current_tenant_id', true), '')
-    COALESCE(
-      NULLIF(auth.jwt() ->> 'tenant_id', ''),
-      ''
-    );
-$$;
-
--- Fix expression using COALESCE cleanly:
-CREATE OR REPLACE FUNCTION app.current_tenant_id()
-RETURNS TEXT
-LANGUAGE SQL
-STABLE
-AS $$
   SELECT COALESCE(
     NULLIF(current_setting('app.current_tenant_id', true), ''),
     NULLIF(auth.jwt() ->> 'tenant_id', ''),

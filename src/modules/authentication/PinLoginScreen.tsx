@@ -1,9 +1,12 @@
 import React, {useEffect, useState} from 'react';
 import {Delete, Lock, ShieldAlert} from 'lucide-react';
 import {TenantBrandLogo} from '../../components/ui/TenantBrandLogo';
-import {authenticateWithPin, getActiveUsers} from '../../services/authentication.service';
+import {
+  authenticateWithPin,
+  getActiveUsers,
+  ROLE_LABELS,
+} from '../../services/authentication.service';
 import {getActiveTenantId} from '../../services/tenant.service';
-import {UserRole} from '../../types/enums';
 import type {StoreSettings, TenantProfile, User} from '../../types/models';
 
 interface PinLoginScreenProps {
@@ -158,7 +161,7 @@ export function PinLoginScreen({
                 >
                   <span className="text-sm font-semibold truncate">{u.name}</span>
                   <span className="text-xs text-slate-500 shrink-0 ml-2">
-                    {u.role === UserRole.PROPRIETARIA ? 'Proprietária' : 'Vendedor(a)'}
+                    {ROLE_LABELS[u.role] || u.role}
                   </span>
                 </button>
               );

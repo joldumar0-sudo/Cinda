@@ -32,8 +32,8 @@ export interface SaveProductInput {
 }
 
 export async function createProduct(actor: User, input: SaveProductInput): Promise<Product> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode criar produtos.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageProducts) {
+    throw new Error('Sem permissão para criar produtos.');
   }
 
   const tenantId = resolveTenantId(actor);
@@ -111,8 +111,8 @@ export async function updateProduct(
   productId: string,
   input: Omit<SaveProductInput, 'quantity'>
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode editar produtos e preços.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageProducts) {
+    throw new Error('Sem permissão para editar produtos e preços.');
   }
 
   const tenantId = resolveTenantId(actor);
@@ -170,8 +170,8 @@ export async function toggleProductActive(
   productId: string,
   active: boolean
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode activar ou desactivar produtos.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageProducts) {
+    throw new Error('Sem permissão para activar ou desactivar produtos.');
   }
   const tenantId = resolveTenantId(actor);
   const existing = await db.products.get(productId);
@@ -211,8 +211,8 @@ export async function adjustStock(
     referenceDoc?: string;
   }
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode ajustar stock manualmente.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageStock) {
+    throw new Error('Sem permissão para ajustar stock manualmente.');
   }
   if (payload.quantity <= 0) {
     throw new Error('A quantidade de ajuste deve ser superior a zero.');
@@ -283,8 +283,8 @@ export async function importProductsFromCsv(
   actor: User,
   rows: Array<Record<string, string>>
 ): Promise<{imported: number; skipped: number}> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode importar produtos.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageProducts) {
+    throw new Error('Sem permissão para importar produtos.');
   }
 
   const tenantId = resolveTenantId(actor);

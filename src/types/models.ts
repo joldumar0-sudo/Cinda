@@ -26,6 +26,12 @@ export interface UserPermissions {
   canViewOwnSales: boolean;
   canCreateCustomerOnSale: boolean;
   canOpenCash: boolean;
+  canManageProducts?: boolean;
+  canManageStock?: boolean;
+  canViewReports?: boolean;
+  canManageSuppliersPurchases?: boolean;
+  canManageExpenses?: boolean;
+  canManageCustomersCredit?: boolean;
 }
 
 export interface User extends SyncMetadata {
@@ -373,10 +379,12 @@ export interface LocalDeviceConfig {
 export interface LocalLicenseCache {
   id: string; // tenantId
   tenantId: string;
-  plan: 'BASIC' | 'PRO' | 'BUSINESS';
+  plan: 'FREE' | 'BASIC' | 'PRO' | 'PREMIUM';
   status: 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'EXPIRED';
   maxDevices: number;
   maxUsers: number;
+  maxProducts?: number;
+  storageMb?: number;
   offlineGraceDays: number;
   issuedAt: string;
   expiresAt: string;

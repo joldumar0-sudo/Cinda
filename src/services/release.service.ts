@@ -26,9 +26,18 @@ export interface EffectiveFeatureFlag {
   label: string;
   description: string;
   enabledByDefault: boolean;
-  minPlan: 'BASIC' | 'PRO' | 'BUSINESS';
+  minPlan: 'FREE' | 'BASIC' | 'PRO' | 'PREMIUM';
   effectiveEnabled: boolean;
   overridden: boolean;
+}
+
+async function getTenantAuthHeaders(tenantId: string): Promise<Record<string, string>> {
+  const devCfg = await db.deviceConfigs.get(tenantId);
+  const headers: Record<string, string> = {'x-tenant-id': tenantId};
+  if (devCfg?.deviceToken) {
+    headers['x-device-token'] = devCfg.deviceToken;
+  }
+  return headers;
 }
 
 export async function getLocalReleaseState(
@@ -55,13 +64,15 @@ export async function checkForReleaseUpdates(
   fetchFn: typeof fetch = fetch
 ): Promise<ReleaseCheckResult> {
   const state = await getLocalReleaseState(tenantId);
+  const headers = await getTenantAuthHeaders(tenantId);
   const res = await fetchFn(
     `/api/releases/check?tenantId=${encodeURIComponent(tenantId)}&version=${encodeURIComponent(
       state.currentVersion
-    )}&schema=3`
+    )}&schema=3`,
+    {headers}
   );
   if (!res.ok) {
-    throw new Error('Não foi possível verificar actualizações neste momento.');
+    throw new Error('Não foi possível verificar actualizações neste momento (verifique se o dispositivo está registado).');
   }
   const data = (await res.json()) as ReleaseCheckResult;
   await db.releaseStates.update(tenantId, {
@@ -79,7 +90,6 @@ export async function applyReleaseUpdate(
   channelId: LocalReleaseState['channelId']
 ): Promise<LocalReleaseState> {
   const current = await getLocalReleaseState(tenantId);
-  // Mandatory pre-update safety backup before applying any release change
   await createLocalBackupSnapshot('PRE_ACTUALIZACAO', actor, tenantId);
 
   const now = new Date().toISOString();
@@ -142,8 +152,10 @@ export async function fetchTenantFeatureFlags(
   fetchFn: typeof fetch = fetch
 ): Promise<EffectiveFeatureFlag[]> {
   try {
+    const headers = await getTenantAuthHeaders(tenantId);
     const res = await fetchFn(
-      `/api/tenants/${encodeURIComponent(tenantId)}/feature-flags`
+      `/api/tenants/${encodeURIComponent(tenantId)}/feature-flags`,
+      {headers}
     );
     if (!res.ok) return [];
     const data = (await res.json()) as {flags?: EffectiveFeatureFlag[]};

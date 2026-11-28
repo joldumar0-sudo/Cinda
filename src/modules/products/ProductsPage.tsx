@@ -33,7 +33,7 @@ interface ProductsPageProps {
 
 export function ProductsPage({user, settings}: ProductsPageProps) {
   const {showToast} = useToast();
-  const isOwner = user.role === UserRole.PROPRIETARIA;
+  const isOwner = user.role === UserRole.PROPRIETARIA || Boolean(user.permissions.canManageProducts);
   const tenantId = resolveTenantId(user);
 
   const products = useLiveQuery(

@@ -1,9 +1,12 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {
+  Bell,
   CheckCircle2,
+  Cloud,
   CloudCog,
   Crown,
   Laptop,
+  Mail,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -11,6 +14,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import {useToast} from '../../components/ui/ToastProvider';
+import {fetchPublicSupabaseConfig, getBrowserSupabaseClient} from '../../lib/supabaseClient';
 import {authorizeOwnerActionByPin} from '../../services/authentication.service';
 import {
   ensureLocalLicense,
@@ -30,7 +34,9 @@ import {
 } from '../../services/release.service';
 import {
   countPendingSyncOperations,
+  fetchSyncHistory,
   getLocalDeviceConfig,
+  getTenantDeviceHeaders,
   listRemoteDevices,
   registerDeviceWithServer,
   runIncrementalSync,
@@ -52,6 +58,32 @@ interface PlatformManagementPanelsProps {
   onOpenDeveloperConsole: () => void;
 }
 
+const NOTIFICATION_EVENT_LABELS: Array<{
+  key:
+    | 'backup_completed'
+    | 'backup_failed'
+    | 'sync_failed'
+    | 'low_stock'
+    | 'daily_summary'
+    | 'cash_close'
+    | 'new_device'
+    | 'suspicious_access'
+    | 'account_suspended'
+    | 'subscription_expiring';
+  label: string;
+}> = [
+  {key: 'backup_completed', label: 'Backup concluído'},
+  {key: 'backup_failed', label: 'Falha de backup'},
+  {key: 'sync_failed', label: 'Falha de sincronização'},
+  {key: 'low_stock', label: 'Stock baixo'},
+  {key: 'daily_summary', label: 'Resumo diário de vendas'},
+  {key: 'cash_close', label: 'Fecho de caixa'},
+  {key: 'new_device', label: 'Novo dispositivo registado'},
+  {key: 'suspicious_access', label: 'Tentativa de acesso suspeito'},
+  {key: 'account_suspended', label: 'Conta suspensa'},
+  {key: 'subscription_expiring', label: 'Subscrição a expirar'},
+];
+
 export function PlatformManagementPanels({
   user,
   tenant,
@@ -65,6 +97,7 @@ export function PlatformManagementPanels({
   const [deviceNameInput, setDeviceNameInput] = useState('Caixa Principal');
   const [pendingCount, setPendingCount] = useState(0);
   const [remoteDevices, setRemoteDevices] = useState<any[]>([]);
+  const [syncHistory, setSyncHistory] = useState<any[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [registeringDevice, setRegisteringDevice] = useState(false);
 
@@ -81,31 +114,81 @@ export function PlatformManagementPanels({
   const [supportSessions, setSupportSessions] = useState<any[]>([]);
   const [ownerPinForSupport, setOwnerPinForSupport] = useState('');
 
+  // Tenant Email Notification Settings
+  const [recipientsInput, setRecipientsInput] = useState(tenant?.email || '');
+  const [notifEvents, setNotifEvents] = useState<Record<string, boolean>>({
+    backup_completed: false,
+    backup_failed: true,
+    sync_failed: true,
+    low_stock: true,
+    daily_summary: false,
+    cash_close: false,
+    new_device: true,
+    suspicious_access: true,
+    account_suspended: true,
+    subscription_expiring: true,
+  });
+  const [emailLogs, setEmailLogs] = useState<any[]>([]);
+  const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [savingNotifs, setSavingNotifs] = useState(false);
+
+  // Optional Supabase Cloud Auth
+  const [cloudAuthReady, setCloudAuthReady] = useState(false);
+  const [cloudEmail, setCloudEmail] = useState(tenant?.email || '');
+  const [cloudPassword, setCloudPassword] = useState('');
+  const [cloudUserEmail, setCloudUserEmail] = useState<string | null>(null);
+  const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
+
   const loadAll = useCallback(async () => {
-    const [devCfg, pending, lic, relState, flags] = await Promise.all([
+    const [devCfg, pending, lic, relState, flags, pubCfg] = await Promise.all([
       getLocalDeviceConfig(tenantId),
       countPendingSyncOperations(tenantId),
       ensureLocalLicense(tenantId),
       getLocalReleaseState(tenantId),
       fetchTenantFeatureFlags(tenantId),
+      fetchPublicSupabaseConfig(),
     ]);
     setDeviceConfig(devCfg || null);
     setPendingCount(pending);
     setLicenseEval(evaluateLicense(lic));
     setReleaseState(relState);
     setFeatureFlags(flags);
+    setCloudAuthReady(pubCfg.authBrowserConfigured);
 
     try {
-      const [devs, sup] = await Promise.all([
-        listRemoteDevices(tenantId),
-        fetch(`/api/support-sessions?tenantId=${encodeURIComponent(tenantId)}`)
-          .then((r) => (r.ok ? r.json() : {sessions: []}))
-          .then((d: {sessions?: any[]}) => d.sessions || []),
-      ]);
-      setRemoteDevices(devs);
-      setSupportSessions(sup);
+      const headers = await getTenantDeviceHeaders(tenantId);
+      if (headers['x-device-token']) {
+        const [devs, sup, notifRes, history] = await Promise.all([
+          listRemoteDevices(tenantId),
+          fetch(`/api/support-sessions?tenantId=${encodeURIComponent(tenantId)}`, {headers})
+            .then((r) => (r.ok ? r.json() : {sessions: []}))
+            .then((d: {sessions?: any[]}) => d.sessions || []),
+          fetch(`/api/notifications/settings?tenantId=${encodeURIComponent(tenantId)}`, {headers})
+            .then((r) => (r.ok ? r.json() : null)),
+          fetchSyncHistory(tenantId),
+        ]);
+        setRemoteDevices(devs);
+        setSupportSessions(sup);
+        setSyncHistory(history);
+        if (notifRes?.settings) {
+          setRecipientsInput((notifRes.settings.recipients || []).join(', '));
+          setNotifEvents(notifRes.settings.events || {});
+          setEmailLogs(notifRes.logs || []);
+          setSmtpConfigured(Boolean(notifRes.smtpConfigured));
+        }
+      }
     } catch {
       // Offline mode
+    }
+
+    try {
+      const sb = await getBrowserSupabaseClient();
+      if (sb) {
+        const {data} = await sb.auth.getUser();
+        setCloudUserEmail(data.user?.email || null);
+      }
+    } catch {
+      // Offline / unconfigured
     }
   }, [tenantId]);
 
@@ -157,6 +240,7 @@ export function PlatformManagementPanels({
   const handleToggleDevice = async (deviceId: string, currentStatus: string) => {
     try {
       await setRemoteDeviceStatus(
+        tenantId,
         deviceId,
         currentStatus === 'ACTIVE' ? 'revoke' : 'activate'
       );
@@ -171,6 +255,126 @@ export function PlatformManagementPanels({
     const lic = await syncLicenseFromServer(tenantId);
     setLicenseEval(evaluateLicense(lic));
     showToast('Licença sincronizada com o servidor.', 'success');
+  };
+
+  const handleSaveNotifSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const recipients = recipientsInput
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    setSavingNotifs(true);
+    try {
+      const headers = await getTenantDeviceHeaders(tenantId);
+      if (!headers['x-device-token']) {
+        throw new Error('Registe primeiro este dispositivo na nuvem.');
+      }
+      const res = await fetch('/api/notifications/settings', {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json', ...headers},
+        body: JSON.stringify({
+          tenantId,
+          recipients,
+          events: notifEvents,
+        }),
+      });
+      const data = (await res.json()) as {error?: string};
+      if (!res.ok) throw new Error(data.error || 'Erro ao guardar preferências.');
+      showToast('Notificações por email da empresa guardadas.', 'success');
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao guardar notificações.', 'error');
+    } finally {
+      setSavingNotifs(false);
+    }
+  };
+
+  const handleSendTestNotification = async () => {
+    try {
+      const headers = await getTenantDeviceHeaders(tenantId);
+      if (!headers['x-device-token']) {
+        throw new Error('Registe primeiro este dispositivo na nuvem.');
+      }
+      const recipients = recipientsInput
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const res = await fetch('/api/notifications/dispatch', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', ...headers},
+        body: JSON.stringify({
+          tenantId,
+          eventType: 'manual_test',
+          subject: `[MERCEARIA PRO POS · ${tenantId}] Teste de Notificações`,
+          message: `Notificação de verificação para ${tenant?.commercialName || tenantId}.`,
+          overrideRecipients: recipients.length ? recipients : undefined,
+        }),
+      });
+      const data = (await res.json()) as {alert?: {status: string; errorMessage?: string}; error?: string};
+      if (!res.ok) throw new Error(data.error || 'Falha no envio.');
+      if (data.alert?.status === 'ENVIADO_SMTP') {
+        showToast('Email de teste enviado com sucesso via SMTP.', 'success');
+      } else if (data.alert?.status === 'SMTP_NAO_CONFIGURADO') {
+        showToast('SMTP ainda não configurado no servidor (SMTP_HOST/USER/PASS).', 'info');
+      } else {
+        showToast(data.alert?.errorMessage || 'Sem destinatário ou erro SMTP.', 'error');
+      }
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao testar email.', 'error');
+    }
+  };
+
+  const handleCloudSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCloudAuthBusy(true);
+    try {
+      const sb = await getBrowserSupabaseClient();
+      if (!sb) throw new Error('Supabase Auth ainda não está configurado no servidor.');
+      const {data, error} = await sb.auth.signInWithPassword({
+        email: cloudEmail.trim(),
+        password: cloudPassword,
+      });
+      if (error || !data.session) {
+        throw new Error(error?.message || 'Credenciais inválidas.');
+      }
+      const headers = await getTenantDeviceHeaders(tenantId);
+      await fetch('/api/auth/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${data.session.access_token}`,
+          ...(headers['x-device-token'] ? {'x-device-token': headers['x-device-token']} : {}),
+        },
+        body: JSON.stringify({tenantId, role: user.role}),
+      });
+      setCloudUserEmail(data.user.email || cloudEmail.trim());
+      setCloudPassword('');
+      showToast('Sessão Cloud Supabase ligada à empresa!', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro na sessão Supabase.', 'error');
+    } finally {
+      setCloudAuthBusy(false);
+    }
+  };
+
+  const handleCloudResetPassword = async () => {
+    if (!cloudEmail.trim()) {
+      showToast('Indique o seu endereço de email primeiro.', 'error');
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/reset-password', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({email: cloudEmail.trim()}),
+      });
+      const data = (await res.json()) as {message?: string; error?: string};
+      if (!res.ok) throw new Error(data.error || 'Falha ao enviar recuperação.');
+      showToast(data.message || 'Instruções enviadas se o email existir.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao recuperar palavra-passe.', 'error');
+    }
   };
 
   const handleCheckUpdates = async () => {
@@ -236,9 +440,10 @@ export function PlatformManagementPanels({
       showToast(auth.error || 'PIN inválido.', 'error');
       return;
     }
+    const headers = await getTenantDeviceHeaders(tenantId);
     const res = await fetch(`/api/support-sessions/${encodeURIComponent(sessionId)}/approve`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', ...headers},
       body: JSON.stringify({
         approvedByUserId: user.id,
         approvedByName: user.name,
@@ -254,8 +459,10 @@ export function PlatformManagementPanels({
   };
 
   const handleRevokeSupport = async (sessionId: string) => {
+    const headers = await getTenantDeviceHeaders(tenantId);
     await fetch(`/api/support-sessions/${encodeURIComponent(sessionId)}/revoke`, {
       method: 'POST',
+      headers,
     });
     showToast('Sessão de suporte revogada imediatamente.', 'success');
     await loadAll();
@@ -333,7 +540,8 @@ export function PlatformManagementPanels({
                 Última sincronização:{' '}
                 {deviceConfig.lastSyncAt
                   ? formatDateTimeMZ(deviceConfig.lastSyncAt)
-                  : 'Ainda não sincronizado'}
+                  : 'Ainda não sincronizado'}{' '}
+                · Cursor #{deviceConfig.lastSyncCursor}
               </p>
             </div>
             <span className="font-semibold text-emerald-800">
@@ -371,6 +579,26 @@ export function PlatformManagementPanels({
             ))}
           </div>
         )}
+
+        {syncHistory.length > 0 && (
+          <div className="pt-1">
+            <p className="text-xs font-semibold text-slate-700 mb-2">
+              Histórico Recente de Sincronização ({syncHistory.length})
+            </p>
+            <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl text-[11px]">
+              {syncHistory.slice(0, 10).map((h) => (
+                <div key={`${h.seq}-${h.entityId}`} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                  <span className="text-slate-700 truncate">
+                    #{h.seq} · <strong>{h.entity}</strong> ({h.resolution})
+                  </span>
+                  <span className="text-slate-500 shrink-0 tabular-nums">
+                    {formatDateTimeMZ(h.serverTimestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 2. Commercial License & Offline Grace Period */}
@@ -385,7 +613,8 @@ export function PlatformManagementPanels({
                 </h2>
                 <p className="text-xs text-slate-500">
                   Estado: {licenseEval.statusLabel} · Validade até{' '}
-                  {formatDateMZ(licenseEval.license.expiresAt)} · Tolerância offline:{' '}
+                  {formatDateMZ(licenseEval.license.expiresAt)} · Limites: {licenseEval.license.maxDevices} disp. /{' '}
+                  {licenseEval.license.maxUsers} util. / {licenseEval.license.maxProducts ?? 5000} prod. · Tolerância:{' '}
                   {licenseEval.license.offlineGraceDays} dias
                 </p>
               </div>
@@ -405,8 +634,8 @@ export function PlatformManagementPanels({
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            {(Object.values(PLAN_CATALOG) as Array<(typeof PLAN_CATALOG)['BASIC']>).map(
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {(Object.values(PLAN_CATALOG) as Array<(typeof PLAN_CATALOG)['FREE']>).map(
               (plan) => {
                 const isCurrent = plan.id === licenseEval.license.plan;
                 return (
@@ -421,7 +650,9 @@ export function PlatformManagementPanels({
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-slate-900">{plan.name}</span>
                       <span className="font-semibold text-emerald-700 tabular-nums">
-                        {formatMT(plan.monthlyPriceMt * 100)}/mês
+                        {plan.monthlyPriceMt === 0
+                          ? 'Gratuito'
+                          : `${formatMT(plan.monthlyPriceMt * 100)}/mês`}
                       </span>
                     </div>
                     <ul className="space-y-1 text-slate-600">
@@ -440,7 +671,156 @@ export function PlatformManagementPanels({
         </div>
       )}
 
-      {/* 3. Independent Updates & Feature Flags */}
+      {/* 3. Tenant Email Notifications (Isolated Per Store) */}
+      <form
+        onSubmit={handleSaveNotifSettings}
+        className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <Bell className="h-5 w-5 text-emerald-700" />
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Notificações por Email da Mercearia
+              </h2>
+              <p className="text-xs text-slate-500">
+                Alertas isolados enviados apenas para os contactos desta loja ({smtpConfigured ? 'SMTP activo' : 'configure SMTP_* no servidor para envio externo'}).
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">
+            Destinatários (separados por vírgula)
+          </label>
+          <div className="relative">
+            <Mail className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={recipientsInput}
+              onChange={(e) => setRecipientsInput(e.target.value)}
+              placeholder="proprietaria@mercearia.co.mz, gestor@mercearia.co.mz"
+              className="w-full min-h-[42px] pl-9 pr-3.5 rounded-xl border border-slate-300 text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+          {NOTIFICATION_EVENT_LABELS.map((item) => (
+            <label
+              key={item.key}
+              className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(notifEvents[item.key])}
+                onChange={(e) =>
+                  setNotifEvents((prev) => ({...prev, [item.key]: e.target.checked}))
+                }
+                className="h-4 w-4 accent-emerald-700"
+              />
+              <span className="text-slate-700">{item.label}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            onClick={handleSendTestNotification}
+            className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Testar Notificação
+          </button>
+          <button
+            type="submit"
+            disabled={savingNotifs}
+            className="min-h-[40px] px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+          >
+            {savingNotifs ? 'A guardar...' : 'Guardar Notificações'}
+          </button>
+        </div>
+
+        {emailLogs.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 space-y-1 text-[11px]">
+            <p className="font-semibold text-slate-600">Últimos envios desta empresa:</p>
+            {emailLogs.slice(0, 4).map((l) => (
+              <div key={l.id} className="flex items-center justify-between text-slate-500">
+                <span className="truncate">
+                  [{l.status}] {l.subject} → {l.recipient}
+                </span>
+                <span className="shrink-0 ml-2 tabular-nums">
+                  {formatDateTimeMZ(l.createdAt)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </form>
+
+      {/* 4. Optional Supabase Cloud Account */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+        <div className="flex items-center gap-2.5">
+          <Cloud className="h-5 w-5 text-slate-700" />
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Conta Cloud Supabase (Opcional)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Autenticação na nuvem para recuperação remota de dispositivos. O acesso diário ao balcão continua a funcionar offline por PIN.
+            </p>
+          </div>
+        </div>
+
+        {!cloudAuthReady ? (
+          <p className="text-xs text-slate-500 rounded-xl bg-slate-50 border border-slate-200 p-3">
+            Para activar contas email Supabase, configure <span className="font-mono">SUPABASE_URL</span>,{' '}
+            <span className="font-mono">SUPABASE_ANON_KEY</span> e <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span> no servidor.
+          </p>
+        ) : cloudUserEmail ? (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs flex items-center justify-between">
+            <span className="text-emerald-950 font-medium">
+              Sessão cloud ligada como <strong>{cloudUserEmail}</strong>
+            </span>
+          </div>
+        ) : (
+          <form onSubmit={handleCloudSignIn} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs items-center">
+            <input
+              type="email"
+              value={cloudEmail}
+              onChange={(e) => setCloudEmail(e.target.value)}
+              placeholder="Email Supabase"
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300"
+              required
+            />
+            <input
+              type="password"
+              value={cloudPassword}
+              onChange={(e) => setCloudPassword(e.target.value)}
+              placeholder="Palavra-passe"
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300"
+              required
+            />
+            <button
+              type="submit"
+              disabled={cloudAuthBusy}
+              className="min-h-[40px] px-3.5 rounded-xl bg-emerald-700 text-white font-semibold hover:bg-emerald-800"
+            >
+              {cloudAuthBusy ? 'A ligar...' : 'Ligar Conta Cloud'}
+            </button>
+            <button
+              type="button"
+              onClick={handleCloudResetPassword}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300 text-slate-700 font-medium hover:bg-slate-50"
+            >
+              Recuperar Palavra-passe
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* 5. Independent Updates & Feature Flags */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -520,7 +900,7 @@ export function PlatformManagementPanels({
         )}
       </div>
 
-      {/* 4. Authorized Technical Support Sessions */}
+      {/* 6. Authorized Technical Support Sessions */}
       {pendingSupportList.length > 0 && (
         <div className="bg-white rounded-2xl border border-amber-300 p-5 space-y-4">
           <div className="flex items-center gap-2.5">

@@ -27,8 +27,8 @@ export async function createSupplier(
   actor: User,
   input: SaveSupplierInput
 ): Promise<Supplier> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode gerir fornecedores.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageSuppliersPurchases) {
+    throw new Error('Sem permissão para gerir fornecedores.');
   }
   const tenantId = resolveTenantId(actor);
   const now = new Date().toISOString();
@@ -65,8 +65,8 @@ export async function updateSupplier(
   supplierId: string,
   input: SaveSupplierInput
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode editar fornecedores.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageSuppliersPurchases) {
+    throw new Error('Sem permissão para editar fornecedores.');
   }
   const tenantId = resolveTenantId(actor);
   const existing = await db.suppliers.get(supplierId);
@@ -90,8 +90,8 @@ export async function toggleSupplierActive(
   supplierId: string,
   active: boolean
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode alterar o estado do fornecedor.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageSuppliersPurchases) {
+    throw new Error('Sem permissão para alterar o estado do fornecedor.');
   }
   const tenantId = resolveTenantId(actor);
   const existing = await db.suppliers.get(supplierId);
@@ -128,8 +128,8 @@ export async function createPurchase(
   actor: User,
   input: CreatePurchaseInput
 ): Promise<{purchase: Purchase; items: PurchaseItem[]}> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode registar compras de mercadoria.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageSuppliersPurchases) {
+    throw new Error('Sem permissão para registar compras de mercadoria.');
   }
   if (!input.items.length) {
     throw new Error('Adicione pelo menos um produto à compra.');
@@ -343,8 +343,8 @@ export async function payPurchaseBalance(
     deductFromOpenCash?: boolean;
   }
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode pagar contas de fornecedores.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageSuppliersPurchases) {
+    throw new Error('Sem permissão para pagar contas de fornecedores.');
   }
   if (payload.amountCents <= 0) {
     throw new Error('O valor pago deve ser superior a zero.');

@@ -9,6 +9,15 @@ import {logAudit} from './audit.service';
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MS = 60 * 1000; // 60 seconds base lockout, scales on repeated blocks
 
+export const ROLE_LABELS: Record<UserRole, string> = {
+  [UserRole.PROPRIETARIA]: 'Proprietária',
+  [UserRole.GESTOR]: 'Gestor(a)',
+  [UserRole.SUPERVISOR]: 'Supervisor(a)',
+  [UserRole.CAIXA]: 'Caixa',
+  [UserRole.ARMAZEM]: 'Armazém',
+  [UserRole.VENDEDOR]: 'Vendedor(a)',
+};
+
 export const OWNER_PERMISSIONS: UserPermissions = {
   canSell: true,
   canReceivePayments: true,
@@ -16,6 +25,12 @@ export const OWNER_PERMISSIONS: UserPermissions = {
   canViewOwnSales: true,
   canCreateCustomerOnSale: true,
   canOpenCash: true,
+  canManageProducts: true,
+  canManageStock: true,
+  canViewReports: true,
+  canManageSuppliersPurchases: true,
+  canManageExpenses: true,
+  canManageCustomersCredit: true,
 };
 
 export const DEFAULT_SELLER_PERMISSIONS: UserPermissions = {
@@ -25,6 +40,73 @@ export const DEFAULT_SELLER_PERMISSIONS: UserPermissions = {
   canViewOwnSales: true,
   canCreateCustomerOnSale: false,
   canOpenCash: false,
+  canManageProducts: false,
+  canManageStock: false,
+  canViewReports: false,
+  canManageSuppliersPurchases: false,
+  canManageExpenses: false,
+  canManageCustomersCredit: false,
+};
+
+export const ROLE_PERMISSION_PRESETS: Record<UserRole, UserPermissions> = {
+  [UserRole.PROPRIETARIA]: {...OWNER_PERMISSIONS},
+  [UserRole.GESTOR]: {
+    canSell: true,
+    canReceivePayments: true,
+    canApplyDiscount: true,
+    canViewOwnSales: true,
+    canCreateCustomerOnSale: true,
+    canOpenCash: true,
+    canManageProducts: true,
+    canManageStock: true,
+    canViewReports: true,
+    canManageSuppliersPurchases: true,
+    canManageExpenses: true,
+    canManageCustomersCredit: true,
+  },
+  [UserRole.SUPERVISOR]: {
+    canSell: true,
+    canReceivePayments: true,
+    canApplyDiscount: true,
+    canViewOwnSales: true,
+    canCreateCustomerOnSale: true,
+    canOpenCash: true,
+    canManageProducts: true,
+    canManageStock: true,
+    canViewReports: true,
+    canManageSuppliersPurchases: false,
+    canManageExpenses: false,
+    canManageCustomersCredit: true,
+  },
+  [UserRole.CAIXA]: {
+    canSell: true,
+    canReceivePayments: true,
+    canApplyDiscount: false,
+    canViewOwnSales: true,
+    canCreateCustomerOnSale: true,
+    canOpenCash: true,
+    canManageProducts: false,
+    canManageStock: false,
+    canViewReports: false,
+    canManageSuppliersPurchases: false,
+    canManageExpenses: false,
+    canManageCustomersCredit: true,
+  },
+  [UserRole.ARMAZEM]: {
+    canSell: false,
+    canReceivePayments: false,
+    canApplyDiscount: false,
+    canViewOwnSales: false,
+    canCreateCustomerOnSale: false,
+    canOpenCash: false,
+    canManageProducts: true,
+    canManageStock: true,
+    canViewReports: false,
+    canManageSuppliersPurchases: true,
+    canManageExpenses: false,
+    canManageCustomersCredit: false,
+  },
+  [UserRole.VENDEDOR]: {...DEFAULT_SELLER_PERMISSIONS},
 };
 
 export async function hasAnyUsers(tenantId = resolveTenantId()): Promise<boolean> {
@@ -362,7 +444,7 @@ export async function createUserAccount(
     permissions:
       payload.role === UserRole.PROPRIETARIA
         ? {...OWNER_PERMISSIONS}
-        : payload.permissions ?? {...DEFAULT_SELLER_PERMISSIONS},
+        : payload.permissions ?? {...(ROLE_PERMISSION_PRESETS[payload.role] || DEFAULT_SELLER_PERMISSIONS)},
     syncStatus: SyncStatus.LOCAL,
     createdAt: now,
     updatedAt: now,
@@ -444,6 +526,7 @@ export async function updateUserPermissionsAndStatus(
   });
 
   await logAudit({
+    tenantId,
     userId: actor.id,
     userName: actor.name,
     action: 'ACTUALIZAR_UTILIZADOR',

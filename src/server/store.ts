@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import net from 'node:net';
 import {
   generateOpaqueToken,
   generateTotpSetup,
@@ -10,15 +9,20 @@ import {
   verifyPasscodeScrypt,
   verifyTotpCode,
 } from './crypto.ts';
+import {isSmtpConfigured, sendSmtpEmail} from './mailer.ts';
 import {getSupabaseAdmin, isSupabaseConfigured} from './supabase.ts';
 import type {
   AppRelease,
   BackupEmailAlertLog,
   BackupSettingsRecord,
   CloudBackupRecord,
+  CloudMembershipRecord,
   FeatureFlag,
   LicensePlan,
   LicenseStatus,
+  NotificationEventKey,
+  NotificationEventsConfig,
+  NotificationSettingsRecord,
   ReleaseChannel,
   ReleaseChannelId,
   ServerDevice,
@@ -27,6 +31,7 @@ import type {
   SupportSession,
   SyncLogEntry,
   SyncOperationInput,
+  TechnicalErrorRecord,
   TenantFeatureOverride,
 } from './types.ts';
 
@@ -55,13 +60,47 @@ const MASTER_LWW_ENTITIES = new Set([
   'settings',
 ]);
 
+export function normalizePlan(plan?: string | null): LicensePlan {
+  if (plan === 'BUSINESS' || plan === 'PREMIUM') return 'PREMIUM';
+  if (plan === 'PRO') return 'PRO';
+  if (plan === 'BASIC') return 'BASIC';
+  if (plan === 'FREE') return 'FREE';
+  return 'PRO';
+}
+
 export const PLAN_DEFAULTS: Record<
   LicensePlan,
-  {maxDevices: number; maxUsers: number; offlineGraceDays: number}
+  {
+    maxDevices: number;
+    maxUsers: number;
+    maxProducts: number;
+    storageMb: number;
+    offlineGraceDays: number;
+  }
 > = {
-  BASIC: {maxDevices: 1, maxUsers: 3, offlineGraceDays: 14},
-  PRO: {maxDevices: 3, maxUsers: 10, offlineGraceDays: 14},
-  BUSINESS: {maxDevices: 10, maxUsers: 30, offlineGraceDays: 30},
+  FREE: {maxDevices: 1, maxUsers: 2, maxProducts: 150, storageMb: 100, offlineGraceDays: 7},
+  BASIC: {maxDevices: 1, maxUsers: 4, maxProducts: 1000, storageMb: 500, offlineGraceDays: 14},
+  PRO: {maxDevices: 3, maxUsers: 12, maxProducts: 5000, storageMb: 2048, offlineGraceDays: 14},
+  PREMIUM: {
+    maxDevices: 10,
+    maxUsers: 50,
+    maxProducts: 50000,
+    storageMb: 10240,
+    offlineGraceDays: 30,
+  },
+};
+
+export const DEFAULT_NOTIFICATION_EVENTS: NotificationEventsConfig = {
+  backup_completed: false,
+  backup_failed: true,
+  sync_failed: true,
+  low_stock: true,
+  daily_summary: false,
+  cash_close: false,
+  new_device: true,
+  suspicious_access: true,
+  account_suspended: true,
+  subscription_expiring: true,
 };
 
 const DEFAULT_CHANNELS: ReleaseChannel[] = [
@@ -111,7 +150,7 @@ const DEFAULT_RELEASES: AppRelease[] = [
     preUpdateBackupRequired: true,
     rollbackSupported: true,
     releaseNotes:
-      'Sincronização multi-dispositivo (Políticas A-D), backups ZIP/email, consola de suporte e licenciamento.',
+      'Plataforma SaaS multi-tenant Supabase, sincronização incremental (Políticas A-D), backups ZIP/Storage, SMTP real e RBAC configurável.',
     status: 'PUBLISHED',
     publishedAt: '2026-11-27T08:00:00.000Z',
   },
@@ -134,21 +173,21 @@ const DEFAULT_FEATURE_FLAGS: FeatureFlag[] = [
     label: 'Pagamento Misto no POS',
     description: 'Permite combinar numerário, M-Pesa, e-Mola e POS numa venda.',
     enabledByDefault: true,
-    minPlan: 'BASIC',
+    minPlan: 'FREE',
   },
   {
     key: 'thermal_58mm',
     label: 'Impressão Térmica 58mm / 80mm / A4',
     description: 'Formatos múltiplos de recibos.',
     enabledByDefault: true,
-    minPlan: 'BASIC',
+    minPlan: 'FREE',
   },
   {
     key: 'zip_encrypted_backup',
     label: 'Backups ZIP Encriptados (AES-256)',
     description: 'Exportação e restauro em ZIP com verificação SHA-256.',
     enabledByDefault: true,
-    minPlan: 'PRO',
+    minPlan: 'BASIC',
   },
   {
     key: 'cloud_sync',
@@ -159,9 +198,9 @@ const DEFAULT_FEATURE_FLAGS: FeatureFlag[] = [
   },
   {
     key: 'email_backup_alerts',
-    label: 'Alertas de Backup por Email',
-    description: 'Notificações de estado e falhas de backup.',
-    enabledByDefault: false,
+    label: 'Alertas e Notificações por Email',
+    description: 'Notificações de backups, stock baixo e segurança.',
+    enabledByDefault: true,
     minPlan: 'PRO',
   },
   {
@@ -176,9 +215,11 @@ const DEFAULT_FEATURE_FLAGS: FeatureFlag[] = [
     label: 'Múltiplos Terminais de Caixa',
     description: 'Operação simultânea em vários caixas/tablets.',
     enabledByDefault: true,
-    minPlan: 'BUSINESS',
+    minPlan: 'PREMIUM',
   },
 ];
+
+const BACKUP_STORAGE_BUCKET = 'mercearia-backups';
 
 export class CentralPlatformStore {
   private tenants = new Map<string, ServerTenant>();
@@ -197,7 +238,10 @@ export class CentralPlatformStore {
   private stockDeltaApplied = new Map<string, number>();
   private backups = new Map<string, CloudBackupRecord[]>();
   private backupSettings = new Map<string, BackupSettingsRecord>();
+  private notificationSettings = new Map<string, NotificationSettingsRecord>();
   private emailAlertLogs = new Map<string, BackupEmailAlertLog[]>();
+  private technicalErrors: TechnicalErrorRecord[] = [];
+  private cloudMemberships = new Map<string, CloudMembershipRecord>();
   private syncSeqCounter = 0;
 
   private adminCreds: {
@@ -253,17 +297,26 @@ export class CentralPlatformStore {
     plan: LicensePlan,
     status: LicenseStatus,
     expiresAt: string,
-    overrides?: {maxDevices?: number; maxUsers?: number; offlineGraceDays?: number}
+    overrides?: {
+      maxDevices?: number;
+      maxUsers?: number;
+      maxProducts?: number;
+      storageMb?: number;
+      offlineGraceDays?: number;
+    }
   ): ServerLicense {
     const now = new Date().toISOString();
-    const defaults = PLAN_DEFAULTS[plan];
+    const normalizedPlan = normalizePlan(plan);
+    const defaults = PLAN_DEFAULTS[normalizedPlan];
     const base = {
       id: `lic-${tenantId}`,
       tenantId,
-      plan,
+      plan: normalizedPlan,
       status,
       maxDevices: overrides?.maxDevices ?? defaults.maxDevices,
       maxUsers: overrides?.maxUsers ?? defaults.maxUsers,
+      maxProducts: overrides?.maxProducts ?? defaults.maxProducts,
+      storageMb: overrides?.storageMb ?? defaults.storageMb,
       offlineGraceDays: overrides?.offlineGraceDays ?? defaults.offlineGraceDays,
       issuedAt: now,
       expiresAt,
@@ -276,6 +329,8 @@ export class CentralPlatformStore {
       status: base.status,
       maxDevices: base.maxDevices,
       maxUsers: base.maxUsers,
+      maxProducts: base.maxProducts,
+      storageMb: base.storageMb,
       offlineGraceDays: base.offlineGraceDays,
       expiresAt: base.expiresAt,
     });
@@ -360,6 +415,43 @@ export class CentralPlatformStore {
     return tenant;
   }
 
+  async getTenant(tenantId: string): Promise<ServerTenant | null> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb.from('tenants').select('*').eq('id', tenantId).maybeSingle();
+      if (data) {
+        const mapped: ServerTenant = {
+          id: data.id,
+          code: data.code,
+          commercialName: data.commercial_name,
+          legalName: data.legal_name,
+          logoDataUrl: data.logo_data_url ?? undefined,
+          nuit: data.nuit,
+          address: data.address,
+          phone: data.phone,
+          email: data.email,
+          ownerName: data.owner_name,
+          currency: data.currency,
+          language: data.language,
+          theme: data.theme,
+          primaryColor: data.primary_color,
+          secondaryColor: data.secondary_color,
+          receiptHeaderMessage: data.receipt_header_message,
+          receiptFooterMessage: data.receipt_footer_message,
+          printConfig: data.print_config,
+          releaseChannelId: data.release_channel_id,
+          pinnedVersion: data.pinned_version,
+          active: data.active,
+          createdAt: data.created_at,
+          updatedAt: data.updated_at,
+        };
+        this.tenants.set(tenantId, mapped);
+        return mapped;
+      }
+    }
+    return this.tenants.get(tenantId) || null;
+  }
+
   async listTenants(): Promise<ServerTenant[]> {
     const sb = getSupabaseAdmin();
     if (sb) {
@@ -396,6 +488,82 @@ export class CentralPlatformStore {
   }
 
   // --------------------------------------------------------------------------
+  // Cloud Memberships (Supabase Auth -> Tenant RBAC Link)
+  // --------------------------------------------------------------------------
+  async listMembershipsForAuthUser(authUserId: string): Promise<CloudMembershipRecord[]> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('cloud_memberships')
+        .select('*')
+        .eq('auth_user_id', authUserId)
+        .eq('active', true);
+      if (data) {
+        return data.map((r) => ({
+          id: r.id,
+          authUserId: r.auth_user_id,
+          email: r.email,
+          tenantId: r.tenant_id,
+          role: r.role,
+          permissions: (r.permissions as Record<string, boolean>) || {},
+          active: Boolean(r.active),
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        }));
+      }
+    }
+    return Array.from(this.cloudMemberships.values()).filter(
+      (m) => m.authUserId === authUserId && m.active
+    );
+  }
+
+  async upsertCloudMembership(input: {
+    authUserId: string;
+    email: string;
+    tenantId: string;
+    role: CloudMembershipRecord['role'];
+    permissions?: Record<string, boolean>;
+  }): Promise<CloudMembershipRecord> {
+    await this.ensureTenantExists(input.tenantId);
+    const now = new Date().toISOString();
+    const id = `${input.authUserId}:${input.tenantId}`;
+    const record: CloudMembershipRecord = {
+      id,
+      authUserId: input.authUserId,
+      email: input.email.toLowerCase(),
+      tenantId: input.tenantId,
+      role: input.role,
+      permissions: input.permissions || {},
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.cloudMemberships.set(id, record);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb.from('cloud_memberships').upsert(
+        {
+          auth_user_id: record.authUserId,
+          email: record.email,
+          tenant_id: record.tenantId,
+          role: record.role,
+          permissions: record.permissions,
+          active: record.active,
+          updated_at: record.updatedAt,
+        },
+        {onConflict: 'auth_user_id,tenant_id'}
+      );
+    }
+    return record;
+  }
+
+  async userHasTenantMembership(authUserId: string, tenantId: string): Promise<CloudMembershipRecord | null> {
+    const list = await this.listMembershipsForAuthUser(authUserId);
+    return list.find((m) => m.tenantId === tenantId && m.active) || null;
+  }
+
+  // --------------------------------------------------------------------------
   // Admin Passcode & TOTP 2FA
   // --------------------------------------------------------------------------
   async getAdminBootstrapStatus(): Promise<{
@@ -403,6 +571,7 @@ export class CentralPlatformStore {
     claimed: boolean;
     totpEnabled: boolean;
     supabaseConfigured: boolean;
+    smtpConfigured: boolean;
   }> {
     const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
     const sb = getSupabaseAdmin();
@@ -418,6 +587,7 @@ export class CentralPlatformStore {
           claimed: Boolean(data.passcode_hash),
           totpEnabled: Boolean(data.totp_enabled),
           supabaseConfigured: true,
+          smtpConfigured: isSmtpConfigured(),
         };
       }
     }
@@ -426,6 +596,7 @@ export class CentralPlatformStore {
       claimed: Boolean(this.adminCreds.passcodeHash),
       totpEnabled: this.adminCreds.totpEnabled,
       supabaseConfigured: isSupabaseConfigured(),
+      smtpConfigured: isSmtpConfigured(),
     };
   }
 
@@ -523,11 +694,26 @@ export class CentralPlatformStore {
       return {ok: false, mfaRequired: false, mfaVerified: false, reason: 'Código inválido.'};
     }
 
-    if (this.adminCreds.totpEnabled && this.adminCreds.totpSecret) {
+    let totpEnabled = this.adminCreds.totpEnabled;
+    let totpSecret = this.adminCreds.totpSecret;
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('platform_admin_credentials')
+        .select('totp_enabled, totp_secret')
+        .eq('id', 'singleton')
+        .maybeSingle();
+      if (data) {
+        totpEnabled = Boolean(data.totp_enabled);
+        totpSecret = data.totp_secret ?? totpSecret;
+      }
+    }
+
+    if (totpEnabled && totpSecret) {
       if (!totpCode?.trim()) {
         return {ok: false, mfaRequired: true, mfaVerified: false};
       }
-      if (!verifyTotpCode(this.adminCreds.totpSecret, totpCode)) {
+      if (!verifyTotpCode(totpSecret, totpCode)) {
         return {
           ok: false,
           mfaRequired: true,
@@ -593,9 +779,15 @@ export class CentralPlatformStore {
     deviceFingerprint: string;
     platform?: string;
     appVersion?: string;
-  }): Promise<{device: Omit<ServerDevice, 'deviceTokenHash'>; deviceToken: string}> {
-    await this.ensureTenantExists(input.tenantId);
+  }): Promise<{device: Omit<ServerDevice, 'deviceTokenHash'>; deviceToken: string; isNewDevice: boolean}> {
+    const tenant = await this.ensureTenantExists(input.tenantId);
+    if (!tenant.active) {
+      throw new Error('Esta conta de empresa encontra-se suspensa.');
+    }
     const license = await this.getLicense(input.tenantId);
+    if (license.status === 'SUSPENDED') {
+      throw new Error('Licença suspensa. Não é possível activar novos dispositivos.');
+    }
 
     const existingList = await this.listDevices(input.tenantId);
     const existingByFingerprint = existingList.find(
@@ -613,6 +805,7 @@ export class CentralPlatformStore {
     const deviceToken = generateOpaqueToken(32);
     const tokenHash = sha256Hex(deviceToken);
     const id = existingByFingerprint?.id || crypto.randomUUID();
+    const isNewDevice = !existingByFingerprint;
 
     const record: ServerDevice = {
       id,
@@ -647,8 +840,17 @@ export class CentralPlatformStore {
       });
     }
 
+    if (isNewDevice && existingList.length > 0) {
+      await this.dispatchNotificationEvent({
+        tenantId: input.tenantId,
+        eventType: 'new_device',
+        subject: `[MERCEARIA PRO POS · ${input.tenantId}] Novo dispositivo registado`,
+        message: `O dispositivo "${record.deviceName}" (${record.platform}) foi associado à sua empresa em ${now}. Se não reconhece este acesso, revogue o dispositivo em Configurações.`,
+      }).catch(() => {});
+    }
+
     const {deviceTokenHash: _hidden, ...safeDevice} = record;
-    return {device: safeDevice, deviceToken};
+    return {device: safeDevice, deviceToken, isNewDevice};
   }
 
   async verifyDeviceToken(tenantId: string, rawToken: string): Promise<ServerDevice | null> {
@@ -689,6 +891,34 @@ export class CentralPlatformStore {
     return null;
   }
 
+  async getDeviceById(deviceId: string): Promise<Omit<ServerDevice, 'deviceTokenHash'> | null> {
+    const existing = this.devices.get(deviceId);
+    if (existing) {
+      const {deviceTokenHash: _h, ...rest} = existing;
+      return rest;
+    }
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb.from('devices').select('*').eq('id', deviceId).maybeSingle();
+      if (data) {
+        return {
+          id: data.id,
+          tenantId: data.tenant_id,
+          deviceName: data.device_name,
+          deviceFingerprint: data.device_fingerprint,
+          platform: data.platform,
+          appVersion: data.app_version,
+          status: data.status,
+          lastSeenAt: data.last_seen_at,
+          lastSyncAt: data.last_sync_at,
+          createdAt: data.created_at,
+          updatedAt: data.updated_at,
+        };
+      }
+    }
+    return null;
+  }
+
   async listDevices(tenantId?: string): Promise<Array<Omit<ServerDevice, 'deviceTokenHash'>>> {
     const sb = getSupabaseAdmin();
     if (sb) {
@@ -718,9 +948,13 @@ export class CentralPlatformStore {
 
   async setDeviceStatus(
     deviceId: string,
+    tenantId: string,
     status: 'ACTIVE' | 'REVOKED' | 'BLOCKED'
   ): Promise<Omit<ServerDevice, 'deviceTokenHash'> | null> {
     const existing = this.devices.get(deviceId);
+    if (existing && existing.tenantId !== tenantId) {
+      return null;
+    }
     const now = new Date().toISOString();
     if (existing) {
       existing.status = status;
@@ -733,6 +967,7 @@ export class CentralPlatformStore {
         .from('devices')
         .update({status, updated_at: now})
         .eq('id', deviceId)
+        .eq('tenant_id', tenantId)
         .select('*')
         .maybeSingle();
       if (data) {
@@ -757,8 +992,343 @@ export class CentralPlatformStore {
   }
 
   // --------------------------------------------------------------------------
-  // Incremental Sync with Conflict Policies A, B, C, D
+  // Incremental Sync with Conflict Policies A, B, C, D + Supabase Table Materialization
   // --------------------------------------------------------------------------
+  private async materializeSyncedEntity(
+    tenantId: string,
+    op: SyncOperationInput
+  ): Promise<void> {
+    const sb = getSupabaseAdmin();
+    if (!sb) return;
+
+    const p = op.payload || {};
+    const now = new Date().toISOString();
+    const id = String(p.id || op.entityId);
+
+    try {
+      switch (op.entity) {
+        case 'categories':
+          await sb.from('categories').upsert({
+            id,
+            tenant_id: tenantId,
+            name: String(p.name || ''),
+            active: p.active !== false,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'suppliers':
+          await sb.from('suppliers').upsert({
+            id,
+            tenant_id: tenantId,
+            name: String(p.name || ''),
+            phone: String(p.phone || ''),
+            address: String(p.address || ''),
+            nuit: String(p.nuit || ''),
+            notes: String(p.notes || ''),
+            active: p.active !== false,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'products':
+          await sb.from('products').upsert({
+            id,
+            tenant_id: tenantId,
+            name: String(p.name || ''),
+            internal_code: String(p.internalCode || ''),
+            barcode: String(p.barcode || ''),
+            category_id: p.categoryId ? String(p.categoryId) : null,
+            category_name: String(p.categoryName || ''),
+            description: String(p.description || ''),
+            unit: String(p.unit || 'UNIDADE'),
+            cost_price_cents: Number(p.costPriceCents || 0),
+            sale_price_cents: Number(p.salePriceCents || 0),
+            quantity: Number(p.quantity || 0),
+            min_stock: Number(p.minStock || 0),
+            max_stock: p.maxStock != null ? Number(p.maxStock) : null,
+            location: String(p.location || ''),
+            supplier_id: p.supplierId ? String(p.supplierId) : null,
+            expiry_date: p.expiryDate ? String(p.expiryDate) : null,
+            favorite: Boolean(p.favorite),
+            active: p.active !== false,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'customers':
+          await sb.from('customers').upsert({
+            id,
+            tenant_id: tenantId,
+            name: String(p.name || ''),
+            phone: String(p.phone || ''),
+            address: String(p.address || ''),
+            notes: String(p.notes || ''),
+            credit_limit_cents: p.creditLimitCents != null ? Number(p.creditLimitCents) : null,
+            current_debt_cents: Number(p.currentDebtCents || 0),
+            active: p.active !== false,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'users':
+          await sb.from('users').upsert({
+            id,
+            tenant_id: tenantId,
+            name: String(p.name || ''),
+            role: String(p.role || 'VENDEDOR'),
+            pin_hash: String(p.pinHash || ''),
+            pin_salt: String(p.pinSalt || ''),
+            active: p.active !== false,
+            permissions: (p.permissions as Record<string, unknown>) || {},
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'cashSessions':
+          await sb.from('cash_sessions').upsert({
+            id,
+            tenant_id: tenantId,
+            opened_by_user_id: String(p.openedByUserId || ''),
+            opened_by_name: String(p.openedByName || ''),
+            opened_at: String(p.openedAt || now),
+            opening_float_cents: Number(p.openingFloatCents || 0),
+            status: String(p.status || 'ABERTO'),
+            closed_by_user_id: p.closedByUserId ? String(p.closedByUserId) : null,
+            closed_by_name: p.closedByName ? String(p.closedByName) : null,
+            closed_at: p.closedAt ? String(p.closedAt) : null,
+            expected_cash_cents: Number(p.expectedCashCents || 0),
+            counted_cash_cents: p.countedCashCents != null ? Number(p.countedCashCents) : null,
+            difference_cents: p.differenceCents != null ? Number(p.differenceCents) : null,
+            notes: p.notes ? String(p.notes) : null,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'cashMovements':
+          await sb.from('cash_movements').upsert({
+            id,
+            tenant_id: tenantId,
+            cash_session_id: String(p.cashSessionId || ''),
+            type: String(p.type || ''),
+            amount_cents: Number(p.amountCents || 0),
+            reason: String(p.reason || ''),
+            direction: String(p.direction || 'IN'),
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            reference_id: p.referenceId ? String(p.referenceId) : null,
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'sales':
+          await sb.from('sales').upsert({
+            id,
+            tenant_id: tenantId,
+            sale_number: String(p.saleNumber || id),
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            customer_id: p.customerId ? String(p.customerId) : null,
+            customer_name: p.customerName ? String(p.customerName) : null,
+            cash_session_id: p.cashSessionId ? String(p.cashSessionId) : null,
+            subtotal_cents: Number(p.subtotalCents || 0),
+            discount_cents: Number(p.discountCents || 0),
+            total_cents: Number(p.totalCents || 0),
+            total_cost_cents: Number(p.totalCostCents || 0),
+            paid_cents: Number(p.paidCents || 0),
+            change_cents: Number(p.changeCents || 0),
+            debt_cents: Number(p.debtCents || 0),
+            payment_method: String(p.paymentMethod || 'DINHEIRO'),
+            status: String(p.status || 'CONCLUIDA'),
+            notes: p.notes ? String(p.notes) : null,
+            void_reason: p.voidReason ? String(p.voidReason) : null,
+            voided_by: p.voidedBy ? String(p.voidedBy) : null,
+            voided_at: p.voidedAt ? String(p.voidedAt) : null,
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'saleItems':
+          await sb.from('sale_items').upsert({
+            id,
+            tenant_id: tenantId,
+            sale_id: String(p.saleId || ''),
+            product_id: String(p.productId || ''),
+            product_name: String(p.productName || ''),
+            unit: String(p.unit || 'UNIDADE'),
+            quantity: Number(p.quantity || 0),
+            unit_cost_cents: Number(p.unitCostCents || 0),
+            unit_price_cents: Number(p.unitPriceCents || 0),
+            subtotal_cents: Number(p.subtotalCents || 0),
+          });
+          break;
+        case 'payments':
+          await sb.from('payments').upsert({
+            id,
+            tenant_id: tenantId,
+            sale_id: p.saleId ? String(p.saleId) : null,
+            credit_transaction_id: p.creditTransactionId ? String(p.creditTransactionId) : null,
+            customer_id: p.customerId ? String(p.customerId) : null,
+            purchase_id: p.purchaseId ? String(p.purchaseId) : null,
+            method: String(p.method || 'DINHEIRO'),
+            amount_cents: Number(p.amountCents || 0),
+            user_id: String(p.userId || ''),
+            notes: p.notes ? String(p.notes) : null,
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'creditTransactions':
+          await sb.from('credit_transactions').upsert({
+            id,
+            tenant_id: tenantId,
+            customer_id: String(p.customerId || ''),
+            customer_name: String(p.customerName || ''),
+            sale_id: String(p.saleId || ''),
+            sale_number: String(p.saleNumber || ''),
+            initial_amount_cents: Number(p.initialAmountCents || 0),
+            paid_amount_cents: Number(p.paidAmountCents || 0),
+            balance_cents: Number(p.balanceCents || 0),
+            due_date: p.dueDate ? String(p.dueDate) : null,
+            status: String(p.status || 'ABERTO'),
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'creditPayments':
+          await sb.from('credit_payments').upsert({
+            id,
+            tenant_id: tenantId,
+            credit_transaction_id: String(p.creditTransactionId || ''),
+            customer_id: String(p.customerId || ''),
+            amount_cents: Number(p.amountCents || 0),
+            method: String(p.method || 'DINHEIRO'),
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            cash_session_id: p.cashSessionId ? String(p.cashSessionId) : null,
+            notes: p.notes ? String(p.notes) : null,
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'purchases':
+          await sb.from('purchases').upsert({
+            id,
+            tenant_id: tenantId,
+            purchase_number: String(p.purchaseNumber || id),
+            supplier_id: String(p.supplierId || ''),
+            supplier_name: String(p.supplierName || ''),
+            invoice_number: p.invoiceNumber ? String(p.invoiceNumber) : null,
+            total_cents: Number(p.totalCents || 0),
+            paid_cents: Number(p.paidCents || 0),
+            balance_cents: Number(p.balanceCents || 0),
+            status: String(p.status || 'PAGO'),
+            notes: p.notes ? String(p.notes) : null,
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'purchaseItems':
+          await sb.from('purchase_items').upsert({
+            id,
+            tenant_id: tenantId,
+            purchase_id: String(p.purchaseId || ''),
+            product_id: String(p.productId || ''),
+            product_name: String(p.productName || ''),
+            quantity: Number(p.quantity || 0),
+            unit_cost_cents: Number(p.unitCostCents || 0),
+            subtotal_cents: Number(p.subtotalCents || 0),
+            expiry_date: p.expiryDate ? String(p.expiryDate) : null,
+          });
+          break;
+        case 'expenses':
+          await sb.from('expenses').upsert({
+            id,
+            tenant_id: tenantId,
+            category: String(p.category || 'OUTROS'),
+            description: String(p.description || ''),
+            amount_cents: Number(p.amountCents || 0),
+            payment_method: String(p.paymentMethod || 'DINHEIRO'),
+            cash_session_id: p.cashSessionId ? String(p.cashSessionId) : null,
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            expense_date: String(p.expenseDate || now.slice(0, 10)),
+            notes: p.notes ? String(p.notes) : null,
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'stockMovements':
+          await sb.from('stock_movements').upsert({
+            id,
+            tenant_id: tenantId,
+            product_id: String(p.productId || ''),
+            product_name: String(p.productName || ''),
+            type: String(p.type || ''),
+            quantity_delta: Number(p.quantityDelta || 0),
+            previous_stock: Number(p.previousStock || 0),
+            new_stock: Number(p.newStock || 0),
+            reason: String(p.reason || ''),
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            reference_doc: p.referenceDoc ? String(p.referenceDoc) : null,
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'auditLogs':
+          await sb.from('audit_logs').upsert({
+            id,
+            tenant_id: tenantId,
+            user_id: String(p.userId || ''),
+            user_name: String(p.userName || ''),
+            action: String(p.action || ''),
+            entity: String(p.entity || ''),
+            entity_id: String(p.entityId || ''),
+            description: String(p.description || ''),
+            created_at: String(p.createdAt || now),
+          });
+          break;
+        case 'settings':
+          await sb.from('store_settings').upsert({
+            id,
+            tenant_id: tenantId,
+            store_name: String(p.storeName || ''),
+            allow_negative_stock: Boolean(p.allowNegativeStock),
+            require_open_cash_for_sale: p.requireOpenCashForSale !== false,
+            default_credit_limit_cents:
+              p.defaultCreditLimitCents != null ? Number(p.defaultCreditLimitCents) : null,
+            expiry_alert_days: Number(p.expiryAlertDays || 30),
+            auto_lock_minutes: Number(p.autoLockMinutes || 10),
+            auto_backup_enabled: p.autoBackupEnabled !== false,
+            max_auto_backups: Number(p.maxAutoBackups || 12),
+            printer_width: String(p.printerWidth || '80mm'),
+            updated_at: String(p.updatedAt || now),
+          });
+          break;
+        case 'tenantProfiles':
+          await this.ensureTenantExists(tenantId, {
+            commercialName: p.commercialName ? String(p.commercialName) : undefined,
+            legalName: p.legalName ? String(p.legalName) : undefined,
+            logoDataUrl: p.logoDataUrl ? String(p.logoDataUrl) : undefined,
+            nuit: p.nuit != null ? String(p.nuit) : undefined,
+            address: p.address != null ? String(p.address) : undefined,
+            phone: p.phone != null ? String(p.phone) : undefined,
+            email: p.email != null ? String(p.email) : undefined,
+            ownerName: p.ownerName != null ? String(p.ownerName) : undefined,
+            theme: p.theme === 'dark' ? 'dark' : 'light',
+            primaryColor: p.primaryColor ? String(p.primaryColor) : undefined,
+            secondaryColor: p.secondaryColor ? String(p.secondaryColor) : undefined,
+            receiptHeaderMessage:
+              p.receiptHeaderMessage != null ? String(p.receiptHeaderMessage) : undefined,
+            receiptFooterMessage:
+              p.receiptFooterMessage != null ? String(p.receiptFooterMessage) : undefined,
+            printConfig:
+              p.printConfig === '58mm' || p.printConfig === 'A4' ? p.printConfig : '80mm',
+          });
+          break;
+        default:
+          break;
+      }
+    } catch (err) {
+      await this.recordTechnicalError({
+        tenantId,
+        source: `sync_materialize:${op.entity}`,
+        severity: 'WARN',
+        message: err instanceof Error ? err.message : 'Falha ao materializar registo em Supabase.',
+        details: {entityId: op.entityId, operationId: op.operationId},
+      });
+    }
+  }
+
   async pushSyncOperations(
     tenantId: string,
     deviceId: string,
@@ -768,7 +1338,11 @@ export class CentralPlatformStore {
     serverCursor: number;
     conflicts: number;
   }> {
-    await this.ensureTenantExists(tenantId);
+    const tenant = await this.ensureTenantExists(tenantId);
+    if (!tenant.active) {
+      throw new Error('Sincronização bloqueada: empresa suspensa.');
+    }
+
     const tenantLogs = this.syncLogs.get(tenantId) || [];
     let snapshots = this.entitySnapshots.get(tenantId);
     if (!snapshots) {
@@ -787,7 +1361,6 @@ export class CentralPlatformStore {
     for (const op of operations) {
       const existingOp = tenantLogs.find((l) => l.operationId === op.operationId);
       if (existingOp) {
-        // Idempotent replay protection
         accepted.push({
           operationId: op.operationId,
           resolution: 'DEDUPED',
@@ -800,7 +1373,6 @@ export class CentralPlatformStore {
       const entityKey = `${op.entity}:${op.entityId}`;
 
       if (APPEND_ONLY_ENTITIES.has(op.entity)) {
-        // Policy A & Policy B: Append-only transactions & stock deltas
         if (op.entity === 'stockMovements') {
           const delta = Number(op.payload.quantityDelta ?? 0);
           const productId = String(op.payload.productId ?? '');
@@ -814,8 +1386,8 @@ export class CentralPlatformStore {
           resolution = 'APPLIED';
         }
         snapshots.set(entityKey, {updatedAt: op.clientTimestamp, payload: op.payload});
+        await this.materializeSyncedEntity(tenantId, op);
       } else if (MASTER_LWW_ENTITIES.has(op.entity)) {
-        // Policy C: Last-Write-Wins for master/catalog records with conflict audit
         const current = snapshots.get(entityKey);
         if (current && current.updatedAt > op.clientTimestamp) {
           resolution = 'CONFLICT_LOGGED';
@@ -825,6 +1397,7 @@ export class CentralPlatformStore {
             resolution = 'LWW_MERGED';
           }
           snapshots.set(entityKey, {updatedAt: op.clientTimestamp, payload: op.payload});
+          await this.materializeSyncedEntity(tenantId, op);
         }
       } else {
         snapshots.set(entityKey, {updatedAt: op.clientTimestamp, payload: op.payload});
@@ -872,6 +1445,15 @@ export class CentralPlatformStore {
     if (dev) {
       dev.lastSeenAt = now;
       dev.lastSyncAt = now;
+    }
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb
+        .from('devices')
+        .update({last_seen_at: now, last_sync_at: now, updated_at: now})
+        .eq('id', deviceId)
+        .eq('tenant_id', tenantId);
     }
 
     return {
@@ -925,17 +1507,58 @@ export class CentralPlatformStore {
     return {operations: matching, serverCursor: maxSeq};
   }
 
+  async listSyncHistory(tenantId: string, limit = 30): Promise<Array<Omit<SyncLogEntry, 'payload'>>> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('sync_log')
+        .select('id, tenant_id, device_id, operation_id, entity, entity_id, action, resolution, client_timestamp, server_timestamp')
+        .eq('tenant_id', tenantId)
+        .order('id', {ascending: false})
+        .limit(limit);
+      if (data) {
+        return data.map((r) => ({
+          seq: Number(r.id),
+          tenantId: r.tenant_id,
+          deviceId: r.device_id,
+          operationId: r.operation_id,
+          entity: r.entity,
+          entityId: r.entity_id,
+          action: r.action,
+          resolution: r.resolution,
+          clientTimestamp: r.client_timestamp,
+          serverTimestamp: r.server_timestamp,
+        }));
+      }
+    }
+
+    return (this.syncLogs.get(tenantId) || [])
+      .slice(-limit)
+      .reverse()
+      .map(({payload: _p, ...rest}) => rest);
+  }
+
   // --------------------------------------------------------------------------
-  // Cloud Backups & Email Alert Dispatch
+  // Cloud Backups, Supabase Storage & Retention
   // --------------------------------------------------------------------------
   async saveCloudBackup(record: CloudBackupRecord): Promise<CloudBackupRecord> {
     await this.ensureTenantExists(record.tenantId);
-    const list = this.backups.get(record.tenantId) || [];
-    const next = [record, ...list.filter((b) => b.id !== record.id)].slice(0, 50);
-    this.backups.set(record.tenantId, next);
 
     const sb = getSupabaseAdmin();
+    let storagePath: string | null = null;
+
     if (sb) {
+      const objectPath = `${record.tenantId}/${record.id}.json`;
+      const {error: storageErr} = await sb.storage
+        .from(BACKUP_STORAGE_BUCKET)
+        .upload(objectPath, Buffer.from(record.payloadJson, 'utf8'), {
+          contentType: 'application/json',
+          upsert: true,
+        });
+      if (!storageErr) {
+        storagePath = objectPath;
+      }
+
       await sb.from('backups').upsert({
         id: record.id,
         tenant_id: record.tenantId,
@@ -951,7 +1574,24 @@ export class CentralPlatformStore {
         created_at: record.createdAt,
       });
     }
-    return record;
+
+    const storedRecord: CloudBackupRecord = {...record, storagePath};
+    const list = this.backups.get(record.tenantId) || [];
+    const next = [storedRecord, ...list.filter((b) => b.id !== record.id)].slice(0, 50);
+    this.backups.set(record.tenantId, next);
+
+    // Optional tenant notification if enabled
+    await this.dispatchNotificationEvent({
+      tenantId: record.tenantId,
+      eventType: record.status === 'CONCLUIDO' ? 'backup_completed' : 'backup_failed',
+      subject:
+        record.status === 'CONCLUIDO'
+          ? `[MERCEARIA PRO POS · ${record.tenantId}] Backup concluído (${record.type})`
+          : `[MERCEARIA PRO POS · ${record.tenantId}] Falha no backup (${record.type})`,
+      message: `Resumo: ${record.summary}. Tamanho: ${(record.sizeBytes / 1024).toFixed(1)} KB. Data: ${record.createdAt}.`,
+    }).catch(() => {});
+
+    return storedRecord;
   }
 
   async listCloudBackups(tenantId: string): Promise<Array<Omit<CloudBackupRecord, 'payloadJson'>>> {
@@ -993,6 +1633,15 @@ export class CentralPlatformStore {
         .eq('id', backupId)
         .maybeSingle();
       if (data) {
+        let payloadJson = data.payload_json;
+        if (!payloadJson) {
+          const {data: blobData} = await sb.storage
+            .from(BACKUP_STORAGE_BUCKET)
+            .download(`${tenantId}/${backupId}.json`);
+          if (blobData) {
+            payloadJson = await blobData.text();
+          }
+        }
         return {
           id: data.id,
           tenantId: data.tenant_id,
@@ -1004,7 +1653,7 @@ export class CentralPlatformStore {
           encrypted: data.encrypted,
           checksumSha256: data.checksum_sha256,
           appVersion: data.app_version,
-          payloadJson: data.payload_json,
+          payloadJson: payloadJson || '',
           createdAt: data.created_at,
         };
       }
@@ -1013,6 +1662,30 @@ export class CentralPlatformStore {
   }
 
   async getBackupSettings(tenantId: string): Promise<BackupSettingsRecord> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('backup_settings')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+      if (data) {
+        const mapped: BackupSettingsRecord = {
+          tenantId: data.tenant_id,
+          incrementalMinutes: Number(data.incremental_minutes || 5),
+          dailyTime: String(data.daily_time || '21:00'),
+          weeklyDay: Number(data.weekly_day ?? 0),
+          notifyEmail: String(data.notify_email || ''),
+          alertOnFailure: Boolean(data.alert_on_failure),
+          lastIncrementalAt: data.last_incremental_at,
+          lastDailyAt: data.last_daily_at,
+          lastWeeklyAt: data.last_weekly_at,
+          updatedAt: data.updated_at,
+        };
+        this.backupSettings.set(tenantId, mapped);
+        return mapped;
+      }
+    }
     const existing = this.backupSettings.get(tenantId);
     if (existing) return existing;
     return {
@@ -1027,6 +1700,7 @@ export class CentralPlatformStore {
   }
 
   async saveBackupSettings(settings: BackupSettingsRecord): Promise<BackupSettingsRecord> {
+    await this.ensureTenantExists(settings.tenantId);
     const next = {...settings, updatedAt: new Date().toISOString()};
     this.backupSettings.set(settings.tenantId, next);
     const sb = getSupabaseAdmin();
@@ -1044,7 +1718,157 @@ export class CentralPlatformStore {
         updated_at: next.updatedAt,
       });
     }
+    // Sync primary notifyEmail into notification_settings recipients if set
+    if (next.notifyEmail.trim()) {
+      const notif = await this.getNotificationSettings(next.tenantId);
+      if (!notif.recipients.includes(next.notifyEmail.trim().toLowerCase())) {
+        await this.saveNotificationSettings({
+          ...notif,
+          recipients: [next.notifyEmail.trim().toLowerCase(), ...notif.recipients].slice(0, 5),
+        });
+      }
+    }
     return next;
+  }
+
+  // --------------------------------------------------------------------------
+  // Tenant-Isolated Email Notifications & Global Technical Errors
+  // --------------------------------------------------------------------------
+  async getNotificationSettings(tenantId: string): Promise<NotificationSettingsRecord> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('notification_settings')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+      if (data) {
+        const mapped: NotificationSettingsRecord = {
+          tenantId: data.tenant_id,
+          recipients: Array.isArray(data.recipients) ? data.recipients : [],
+          events: {
+            ...DEFAULT_NOTIFICATION_EVENTS,
+            ...((data.events as Partial<NotificationEventsConfig>) || {}),
+          },
+          updatedAt: data.updated_at,
+        };
+        this.notificationSettings.set(tenantId, mapped);
+        return mapped;
+      }
+    }
+    const existing = this.notificationSettings.get(tenantId);
+    if (existing) return existing;
+    const tenant = this.tenants.get(tenantId);
+    const fallbackRecipients = tenant?.email ? [tenant.email.trim().toLowerCase()] : [];
+    return {
+      tenantId,
+      recipients: fallbackRecipients,
+      events: {...DEFAULT_NOTIFICATION_EVENTS},
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async saveNotificationSettings(
+    input: NotificationSettingsRecord
+  ): Promise<NotificationSettingsRecord> {
+    await this.ensureTenantExists(input.tenantId);
+    const cleanRecipients = Array.from(
+      new Set(input.recipients.map((r) => r.trim().toLowerCase()).filter(Boolean))
+    ).slice(0, 10);
+
+    const next: NotificationSettingsRecord = {
+      tenantId: input.tenantId,
+      recipients: cleanRecipients,
+      events: {...DEFAULT_NOTIFICATION_EVENTS, ...input.events},
+      updatedAt: new Date().toISOString(),
+    };
+    this.notificationSettings.set(input.tenantId, next);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb.from('notification_settings').upsert({
+        tenant_id: next.tenantId,
+        recipients: next.recipients,
+        events: next.events,
+        updated_at: next.updatedAt,
+      });
+    }
+    return next;
+  }
+
+  private async saveEmailLog(entry: BackupEmailAlertLog): Promise<void> {
+    const list = this.emailAlertLogs.get(entry.tenantId) || [];
+    this.emailAlertLogs.set(entry.tenantId, [entry, ...list].slice(0, 50));
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb.from('email_logs').insert({
+        id: entry.id,
+        tenant_id: entry.tenantId,
+        event_type: entry.eventType,
+        recipient: entry.recipient,
+        subject: entry.subject,
+        status: entry.status,
+        message: entry.message,
+        error_message: entry.errorMessage ?? null,
+        created_at: entry.createdAt,
+      });
+    }
+  }
+
+  async dispatchNotificationEvent(input: {
+    tenantId: string;
+    eventType: NotificationEventKey | 'manual_test';
+    subject: string;
+    message: string;
+    overrideRecipients?: string[];
+  }): Promise<BackupEmailAlertLog | null> {
+    const settings = await this.getNotificationSettings(input.tenantId);
+    if (
+      input.eventType !== 'manual_test' &&
+      !settings.events[input.eventType] &&
+      !input.overrideRecipients?.length
+    ) {
+      return null;
+    }
+
+    const backupCfg = await this.getBackupSettings(input.tenantId);
+    const tenant = await this.getTenant(input.tenantId);
+    const targets =
+      input.overrideRecipients && input.overrideRecipients.length > 0
+        ? input.overrideRecipients
+        : settings.recipients.length > 0
+          ? settings.recipients
+          : backupCfg.notifyEmail.trim()
+            ? [backupCfg.notifyEmail.trim()]
+            : tenant?.email?.trim()
+              ? [tenant.email.trim()]
+              : [];
+
+    if (targets.length === 0) {
+      return null;
+    }
+
+    const sendRes = await sendSmtpEmail({
+      to: targets,
+      subject: input.subject,
+      text: input.message,
+    });
+
+    const log: BackupEmailAlertLog = {
+      id: crypto.randomUUID(),
+      tenantId: input.tenantId,
+      eventType: input.eventType,
+      recipient: targets.join(', '),
+      subject: input.subject,
+      status: sendRes.status,
+      message: input.message,
+      errorMessage: sendRes.errorMessage ?? null,
+      createdAt: new Date().toISOString(),
+    };
+
+    await this.saveEmailLog(log);
+    return log;
   }
 
   async dispatchBackupEmailAlert(input: {
@@ -1053,42 +1877,132 @@ export class CentralPlatformStore {
     subject: string;
     message: string;
   }): Promise<BackupEmailAlertLog> {
-    const smtpHost = process.env.SMTP_HOST?.trim();
-    const smtpPort = Number(process.env.SMTP_PORT || 587);
-    let status: BackupEmailAlertLog['status'] = 'REGISTADO_SEM_SMTP';
+    const log = await this.dispatchNotificationEvent({
+      tenantId: input.tenantId,
+      eventType: 'manual_test',
+      subject: input.subject,
+      message: input.message,
+      overrideRecipients: [input.recipient],
+    });
+    if (log) return log;
+    return {
+      id: crypto.randomUUID(),
+      tenantId: input.tenantId,
+      eventType: 'manual_test',
+      recipient: input.recipient,
+      subject: input.subject,
+      status: 'ERRO',
+      message: input.message,
+      errorMessage: 'Falha ao processar destinatário.',
+      createdAt: new Date().toISOString(),
+    };
+  }
 
-    if (smtpHost && net.isIP(smtpHost) === 0) {
-      // Quick non-blocking TCP reachability probe if SMTP_HOST is configured
-      status = await new Promise<BackupEmailAlertLog['status']>((resolve) => {
-        const socket = net.createConnection({host: smtpHost, port: smtpPort, timeout: 2500}, () => {
-          socket.end();
-          resolve('ENVIADO_SMTP');
-        });
-        socket.on('error', () => resolve('ERRO'));
-        socket.on('timeout', () => {
-          socket.destroy();
-          resolve('ERRO');
-        });
+  async listBackupEmailAlerts(tenantId: string): Promise<BackupEmailAlertLog[]> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('email_logs')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('created_at', {ascending: false})
+        .limit(30);
+      if (data) {
+        return data.map((r) => ({
+          id: r.id,
+          tenantId: r.tenant_id,
+          eventType: r.event_type,
+          recipient: r.recipient,
+          subject: r.subject,
+          status: r.status,
+          message: r.message,
+          errorMessage: r.error_message,
+          createdAt: r.created_at,
+        }));
+      }
+    }
+    return this.emailAlertLogs.get(tenantId) || [];
+  }
+
+  async recordTechnicalError(input: {
+    tenantId?: string | null;
+    source: string;
+    severity?: TechnicalErrorRecord['severity'];
+    message: string;
+    details?: Record<string, unknown>;
+  }): Promise<TechnicalErrorRecord> {
+    const record: TechnicalErrorRecord = {
+      id: crypto.randomUUID(),
+      tenantId: input.tenantId ?? null,
+      source: input.source,
+      severity: input.severity || 'ERROR',
+      message: input.message.slice(0, 600),
+      details: input.details || {},
+      resolved: false,
+      createdAt: new Date().toISOString(),
+    };
+    this.technicalErrors = [record, ...this.technicalErrors].slice(0, 100);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb.from('technical_errors').insert({
+        id: record.id,
+        tenant_id: record.tenantId,
+        source: record.source,
+        severity: record.severity,
+        message: record.message,
+        details: record.details,
+        resolved: false,
+        created_at: record.createdAt,
       });
     }
 
-    const log: BackupEmailAlertLog = {
-      id: crypto.randomUUID(),
-      tenantId: input.tenantId,
-      recipient: input.recipient,
-      subject: input.subject,
-      status,
-      message: input.message,
-      createdAt: new Date().toISOString(),
-    };
+    const adminEmail =
+      process.env.PLATFORM_ADMIN_EMAIL?.trim() || process.env.BACKUP_ALERT_EMAIL?.trim();
+    if (adminEmail && record.severity === 'CRITICAL') {
+      const res = await sendSmtpEmail({
+        to: adminEmail,
+        subject: `[MERCEARIA PRO POS · Erro Técnico Crítico] ${record.source}`,
+        text: `Empresa: ${record.tenantId || 'GLOBAL'}\nOrigem: ${record.source}\nMensagem: ${record.message}\nData: ${record.createdAt}`,
+      });
+      await this.saveEmailLog({
+        id: crypto.randomUUID(),
+        tenantId: 'PLATFORM',
+        eventType: 'technical_error',
+        recipient: adminEmail,
+        subject: `[Erro Crítico] ${record.source}`,
+        status: res.status,
+        message: record.message,
+        errorMessage: res.errorMessage ?? null,
+        createdAt: record.createdAt,
+      });
+    }
 
-    const list = this.emailAlertLogs.get(input.tenantId) || [];
-    this.emailAlertLogs.set(input.tenantId, [log, ...list].slice(0, 30));
-    return log;
+    return record;
   }
 
-  listBackupEmailAlerts(tenantId: string): BackupEmailAlertLog[] {
-    return this.emailAlertLogs.get(tenantId) || [];
+  async listTechnicalErrors(limit = 40): Promise<TechnicalErrorRecord[]> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('technical_errors')
+        .select('*')
+        .order('created_at', {ascending: false})
+        .limit(limit);
+      if (data) {
+        return data.map((r) => ({
+          id: r.id,
+          tenantId: r.tenant_id,
+          source: r.source,
+          severity: r.severity,
+          message: r.message,
+          details: (r.details as Record<string, unknown>) || {},
+          resolved: Boolean(r.resolved),
+          createdAt: r.created_at,
+        }));
+      }
+    }
+    return this.technicalErrors.slice(0, limit);
   }
 
   // --------------------------------------------------------------------------
@@ -1103,14 +2017,18 @@ export class CentralPlatformStore {
         .eq('tenant_id', tenantId)
         .maybeSingle();
       if (data) {
+        const plan = normalizePlan(data.plan);
+        const def = PLAN_DEFAULTS[plan];
         return {
           id: data.id,
           tenantId: data.tenant_id,
-          plan: data.plan,
+          plan,
           status: data.status,
-          maxDevices: data.max_devices,
-          maxUsers: data.max_users,
-          offlineGraceDays: data.offline_grace_days,
+          maxDevices: Number(data.max_devices ?? def.maxDevices),
+          maxUsers: Number(data.max_users ?? def.maxUsers),
+          maxProducts: Number(data.max_products ?? def.maxProducts),
+          storageMb: Number(data.storage_mb ?? def.storageMb),
+          offlineGraceDays: Number(data.offline_grace_days ?? def.offlineGraceDays),
           issuedAt: data.issued_at,
           expiresAt: data.expires_at,
           lastVerifiedAt: data.last_verified_at,
@@ -1134,6 +2052,8 @@ export class CentralPlatformStore {
     expiresAt: string;
     maxDevices?: number;
     maxUsers?: number;
+    maxProducts?: number;
+    storageMb?: number;
     offlineGraceDays?: number;
   }): Promise<ServerLicense> {
     await this.ensureTenantExists(input.tenantId);
@@ -1145,6 +2065,8 @@ export class CentralPlatformStore {
       {
         maxDevices: input.maxDevices,
         maxUsers: input.maxUsers,
+        maxProducts: input.maxProducts,
+        storageMb: input.storageMb,
         offlineGraceDays: input.offlineGraceDays,
       }
     );
@@ -1160,6 +2082,8 @@ export class CentralPlatformStore {
           status: next.status,
           max_devices: next.maxDevices,
           max_users: next.maxUsers,
+          max_products: next.maxProducts,
+          storage_mb: next.storageMb,
           offline_grace_days: next.offlineGraceDays,
           issued_at: next.issuedAt,
           expires_at: next.expiresAt,
@@ -1170,6 +2094,16 @@ export class CentralPlatformStore {
         {onConflict: 'tenant_id'}
       );
     }
+
+    if (input.status === 'SUSPENDED') {
+      await this.dispatchNotificationEvent({
+        tenantId: input.tenantId,
+        eventType: 'account_suspended',
+        subject: `[MERCEARIA PRO POS · ${input.tenantId}] Aviso de Suspensão da Licença`,
+        message: `A subscrição da sua empresa foi suspensa na plataforma. O acesso offline local mantém-se protegido, mas a sincronização na nuvem está temporariamente desactivada.`,
+      }).catch(() => {});
+    }
+
     return next;
   }
 
@@ -1285,12 +2219,36 @@ export class CentralPlatformStore {
     Array<FeatureFlag & {effectiveEnabled: boolean; overridden: boolean}>
   > {
     const license = await this.getLicense(tenantId);
-    const planRank: Record<LicensePlan, number> = {BASIC: 1, PRO: 2, BUSINESS: 3};
-    const currentRank = planRank[license.plan];
+    const planRank: Record<LicensePlan, number> = {
+      FREE: 1,
+      BASIC: 2,
+      PRO: 3,
+      PREMIUM: 4,
+    };
+    const currentRank = planRank[normalizePlan(license.plan)];
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('tenant_feature_overrides')
+        .select('*')
+        .eq('tenant_id', tenantId);
+      if (data) {
+        for (const r of data) {
+          this.featureOverrides.set(`${tenantId}:${r.feature_key}`, {
+            id: r.id,
+            tenantId: r.tenant_id,
+            featureKey: r.feature_key,
+            enabled: Boolean(r.enabled),
+            updatedAt: r.updated_at,
+          });
+        }
+      }
+    }
 
     return Array.from(this.featureFlags.values()).map((flag) => {
       const ov = this.featureOverrides.get(`${tenantId}:${flag.key}`);
-      const planAllows = currentRank >= planRank[flag.minPlan];
+      const planAllows = currentRank >= planRank[normalizePlan(flag.minPlan)];
       const effectiveEnabled = ov ? ov.enabled : flag.enabledByDefault && planAllows;
       return {
         ...flag,
@@ -1351,16 +2309,66 @@ export class CentralPlatformStore {
       createdAt: new Date().toISOString(),
     };
     this.supportSessions.set(session.id, session);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb.from('support_sessions').insert({
+        id: session.id,
+        tenant_id: session.tenantId,
+        requested_by: session.requestedBy,
+        reason: session.reason,
+        scope: session.scope,
+        status: session.status,
+        duration_minutes: session.durationMinutes,
+        created_at: session.createdAt,
+      });
+    }
     return session;
+  }
+
+  async getSupportSession(sessionId: string): Promise<SupportSession | null> {
+    const mem = this.supportSessions.get(sessionId);
+    if (mem) return mem;
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data} = await sb
+        .from('support_sessions')
+        .select('*')
+        .eq('id', sessionId)
+        .maybeSingle();
+      if (data) {
+        const mapped: SupportSession = {
+          id: data.id,
+          tenantId: data.tenant_id,
+          requestedBy: data.requested_by,
+          reason: data.reason,
+          scope: data.scope,
+          status: data.status,
+          durationMinutes: data.duration_minutes,
+          approvedByUserId: data.approved_by_user_id,
+          approvedByName: data.approved_by_name,
+          approvedAt: data.approved_at,
+          expiresAt: data.expires_at,
+          revokedAt: data.revoked_at,
+          createdAt: data.created_at,
+        };
+        this.supportSessions.set(mapped.id, mapped);
+        return mapped;
+      }
+    }
+    return null;
   }
 
   async approveSupportSession(
     sessionId: string,
+    tenantId: string,
     approvedByUserId: string,
     approvedByName: string
   ): Promise<SupportSession> {
-    const session = this.supportSessions.get(sessionId);
-    if (!session) throw new Error('Pedido de suporte não encontrado.');
+    const session = await this.getSupportSession(sessionId);
+    if (!session || session.tenantId !== tenantId) {
+      throw new Error('Pedido de suporte não encontrado para esta empresa.');
+    }
     if (session.status !== 'PENDING') {
       throw new Error('Este pedido de suporte já não está pendente.');
     }
@@ -1372,19 +2380,72 @@ export class CentralPlatformStore {
     session.approvedAt = now.toISOString();
     session.expiresAt = expires.toISOString();
     this.supportSessions.set(sessionId, session);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb
+        .from('support_sessions')
+        .update({
+          status: session.status,
+          approved_by_user_id: session.approvedByUserId,
+          approved_by_name: session.approvedByName,
+          approved_at: session.approvedAt,
+          expires_at: session.expiresAt,
+        })
+        .eq('id', sessionId)
+        .eq('tenant_id', tenantId);
+    }
     return session;
   }
 
-  async revokeSupportSession(sessionId: string): Promise<SupportSession> {
-    const session = this.supportSessions.get(sessionId);
-    if (!session) throw new Error('Sessão de suporte não encontrada.');
+  async revokeSupportSession(sessionId: string, tenantId: string): Promise<SupportSession> {
+    const session = await this.getSupportSession(sessionId);
+    if (!session || session.tenantId !== tenantId) {
+      throw new Error('Sessão de suporte não encontrada.');
+    }
     session.status = 'REVOKED';
     session.revokedAt = new Date().toISOString();
     this.supportSessions.set(sessionId, session);
+
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      await sb
+        .from('support_sessions')
+        .update({status: 'REVOKED', revoked_at: session.revokedAt})
+        .eq('id', sessionId)
+        .eq('tenant_id', tenantId);
+    }
     return session;
   }
 
-  listSupportSessions(tenantId?: string): SupportSession[] {
+  async listSupportSessions(tenantId?: string): Promise<SupportSession[]> {
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const q = sb.from('support_sessions').select('*').order('created_at', {ascending: false});
+      const {data} = tenantId ? await q.eq('tenant_id', tenantId) : await q;
+      if (data) {
+        const nowIso = new Date().toISOString();
+        return data.map((r) => ({
+          id: r.id,
+          tenantId: r.tenant_id,
+          requestedBy: r.requested_by,
+          reason: r.reason,
+          scope: r.scope,
+          status:
+            r.status === 'APPROVED' && r.expires_at && r.expires_at < nowIso
+              ? 'EXPIRED'
+              : r.status,
+          durationMinutes: r.duration_minutes,
+          approvedByUserId: r.approved_by_user_id,
+          approvedByName: r.approved_by_name,
+          approvedAt: r.approved_at,
+          expiresAt: r.expires_at,
+          revokedAt: r.revoked_at,
+          createdAt: r.created_at,
+        }));
+      }
+    }
+
     const nowIso = new Date().toISOString();
     return Array.from(this.supportSessions.values())
       .map((s) => {
@@ -1397,15 +2458,29 @@ export class CentralPlatformStore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  async hasActiveApprovedSupportSession(tenantId: string): Promise<boolean> {
+    const sessions = await this.listSupportSessions(tenantId);
+    const nowIso = new Date().toISOString();
+    return sessions.some(
+      (s) => s.status === 'APPROVED' && (!s.expiresAt || s.expiresAt > nowIso)
+    );
+  }
+
   // --------------------------------------------------------------------------
-  // Consolidated Developer Console Metrics
+  // Consolidated Developer Console Metrics (Zero Cross-Tenant Business Leaks)
   // --------------------------------------------------------------------------
   async getAdminOverview(): Promise<{
     tenantsCount: number;
     activeTenants: number;
+    suspendedTenants: number;
     totalDevices: number;
     activeDevices: number;
     pendingSupportSessions: number;
+    backupsCompleted: number;
+    backupsFailed: number;
+    technicalErrorsCount: number;
+    planBreakdown: Record<LicensePlan, number>;
+    recentErrors: TechnicalErrorRecord[];
     tenants: Array<{
       tenant: ServerTenant;
       license: ServerLicense;
@@ -1416,11 +2491,23 @@ export class CentralPlatformStore {
   }> {
     const tenants = await this.listTenants();
     const devices = await this.listDevices();
+    let backupsCompleted = 0;
+    let backupsFailed = 0;
+    const planBreakdown: Record<LicensePlan, number> = {
+      FREE: 0,
+      BASIC: 0,
+      PRO: 0,
+      PREMIUM: 0,
+    };
+
     const rows = await Promise.all(
       tenants.map(async (tenant) => {
         const tenantDevices = devices.filter((d) => d.tenantId === tenant.id);
         const license = await this.getLicense(tenant.id);
+        planBreakdown[normalizePlan(license.plan)] += 1;
         const backups = await this.listCloudBackups(tenant.id);
+        backupsCompleted += backups.filter((b) => b.status === 'CONCLUIDO').length;
+        backupsFailed += backups.filter((b) => b.status !== 'CONCLUIDO').length;
         const lastSyncAt =
           tenantDevices
             .map((d) => d.lastSyncAt)
@@ -1436,14 +2523,22 @@ export class CentralPlatformStore {
         };
       })
     );
-    const pendingSupport = this.listSupportSessions().filter((s) => s.status === 'PENDING').length;
+    const supportSessions = await this.listSupportSessions();
+    const pendingSupport = supportSessions.filter((s) => s.status === 'PENDING').length;
+    const recentErrors = await this.listTechnicalErrors(25);
 
     return {
       tenantsCount: tenants.length,
       activeTenants: tenants.filter((t) => t.active).length,
+      suspendedTenants: tenants.filter((t) => !t.active).length,
       totalDevices: devices.length,
       activeDevices: devices.filter((d) => d.status === 'ACTIVE').length,
       pendingSupportSessions: pendingSupport,
+      backupsCompleted,
+      backupsFailed,
+      technicalErrorsCount: recentErrors.filter((e) => !e.resolved).length,
+      planBreakdown,
+      recentErrors,
       tenants: rows,
     };
   }

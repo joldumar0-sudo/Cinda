@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import {APP_ROUTES, canAccessRoute, type AppRoute} from '../../app/routes';
 import {useOnlineStatus} from '../../hooks/useOnlineStatus';
+import {ROLE_LABELS} from '../../services/authentication.service';
 import {UserRole} from '../../types/enums';
 import type {StoreSettings, TenantProfile, User} from '../../types/models';
 import {PWAInstallButton} from '../ui/PWAInstallButton';
@@ -79,6 +80,7 @@ export function AppShell({
   const isDarkSidebar = tenant?.theme === 'dark';
 
   // Mobile bottom tabs: up to 4 primary actions + More button if owner
+  const hasMoreMenu = visibleRoutes.length > 4 || user.role === UserRole.PROPRIETARIA;
   const mobilePrimaryRoutes: AppRoute[] =
     user.role === UserRole.PROPRIETARIA
       ? ['dashboard', 'sales', 'cash', 'products']
@@ -232,7 +234,7 @@ export function AppShell({
             )}
 
             <div className="hidden sm:block text-xs text-slate-500">
-              {user.name} · {user.role === UserRole.PROPRIETARIA ? 'Proprietária' : 'Vendedor(a)'}
+              {user.name} · {ROLE_LABELS[user.role] || user.role}
             </div>
 
             {activeRoute !== 'sales' && (
@@ -271,7 +273,7 @@ export function AppShell({
       >
         <div
           className={`grid h-16 items-center ${
-            user.role === UserRole.PROPRIETARIA ? 'grid-cols-5' : 'grid-cols-4'
+            hasMoreMenu ? 'grid-cols-5' : 'grid-cols-4'
           }`}
         >
           {mobilePrimaryRoutes.map((routeId) => {
@@ -296,7 +298,7 @@ export function AppShell({
             );
           })}
 
-          {user.role === UserRole.PROPRIETARIA ? (
+          {hasMoreMenu ? (
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}

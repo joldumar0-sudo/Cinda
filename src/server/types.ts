@@ -1,8 +1,20 @@
-export type LicensePlan = 'BASIC' | 'PRO' | 'BUSINESS';
+export type LicensePlan = 'FREE' | 'BASIC' | 'PRO' | 'PREMIUM';
 export type LicenseStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'EXPIRED';
 export type ReleaseChannelId = 'STABLE' | 'PILOT' | 'BETA' | 'PINNED';
 export type DeviceStatus = 'ACTIVE' | 'REVOKED' | 'BLOCKED';
 export type SupportSessionStatus = 'PENDING' | 'APPROVED' | 'REVOKED' | 'EXPIRED';
+
+export type NotificationEventKey =
+  | 'backup_completed'
+  | 'backup_failed'
+  | 'sync_failed'
+  | 'low_stock'
+  | 'daily_summary'
+  | 'cash_close'
+  | 'new_device'
+  | 'suspicious_access'
+  | 'account_suspended'
+  | 'subscription_expiring';
 
 export interface ServerTenant {
   id: string;
@@ -52,6 +64,8 @@ export interface ServerLicense {
   status: LicenseStatus;
   maxDevices: number;
   maxUsers: number;
+  maxProducts: number;
+  storageMb: number;
   offlineGraceDays: number;
   issuedAt: string;
   expiresAt: string;
@@ -145,6 +159,7 @@ export interface CloudBackupRecord {
   encrypted: boolean;
   checksumSha256?: string | null;
   appVersion?: string | null;
+  storagePath?: string | null;
   payloadJson: string;
   createdAt: string;
 }
@@ -162,12 +177,46 @@ export interface BackupSettingsRecord {
   updatedAt: string;
 }
 
+export type NotificationEventsConfig = Record<NotificationEventKey, boolean>;
+
+export interface NotificationSettingsRecord {
+  tenantId: string;
+  recipients: string[];
+  events: NotificationEventsConfig;
+  updatedAt: string;
+}
+
 export interface BackupEmailAlertLog {
   id: string;
   tenantId: string;
+  eventType: string;
   recipient: string;
   subject: string;
-  status: 'ENVIADO_SMTP' | 'REGISTADO_SEM_SMTP' | 'ERRO';
+  status: 'ENVIADO_SMTP' | 'SMTP_NAO_CONFIGURADO' | 'ERRO';
   message: string;
+  errorMessage?: string | null;
   createdAt: string;
+}
+
+export interface TechnicalErrorRecord {
+  id: string;
+  tenantId?: string | null;
+  source: string;
+  severity: 'WARN' | 'ERROR' | 'CRITICAL';
+  message: string;
+  details?: Record<string, unknown>;
+  resolved: boolean;
+  createdAt: string;
+}
+
+export interface CloudMembershipRecord {
+  id: string;
+  authUserId: string;
+  email: string;
+  tenantId: string;
+  role: 'PROPRIETARIA' | 'GESTOR' | 'SUPERVISOR' | 'CAIXA' | 'ARMAZEM' | 'VENDEDOR';
+  permissions: Record<string, boolean>;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
 }

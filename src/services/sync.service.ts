@@ -436,6 +436,17 @@ export async function runIncrementalSync(
   return {pushed, pulled, conflicts, cursor, syncedAt};
 }
 
+export async function getTenantDeviceHeaders(
+  tenantId = resolveTenantId()
+): Promise<Record<string, string>> {
+  const cfg = await getLocalDeviceConfig(tenantId);
+  const headers: Record<string, string> = {'x-tenant-id': tenantId};
+  if (cfg?.deviceToken) {
+    headers['x-device-token'] = cfg.deviceToken;
+  }
+  return headers;
+}
+
 export async function listRemoteDevices(
   tenantId: string,
   fetchFn: typeof fetch = fetch
@@ -453,21 +464,51 @@ export async function listRemoteDevices(
     createdAt: string;
   }>
 > {
-  const res = await fetchFn(`/api/devices?tenantId=${encodeURIComponent(tenantId)}`);
+  const headers = await getTenantDeviceHeaders(tenantId);
+  if (!headers['x-device-token']) return [];
+  const res = await fetchFn(`/api/devices?tenantId=${encodeURIComponent(tenantId)}`, {
+    headers,
+  });
   if (!res.ok) return [];
   const data = (await res.json()) as {devices?: any[]};
   return data.devices || [];
 }
 
 export async function setRemoteDeviceStatus(
+  tenantId: string,
   deviceId: string,
   action: 'revoke' | 'activate',
   fetchFn: typeof fetch = fetch
 ): Promise<void> {
+  const headers = await getTenantDeviceHeaders(tenantId);
   const res = await fetchFn(`/api/devices/${encodeURIComponent(deviceId)}/${action}`, {
     method: 'POST',
+    headers,
   });
   if (!res.ok) {
     throw new Error('Não foi possível actualizar o estado do dispositivo.');
   }
+}
+
+export async function fetchSyncHistory(
+  tenantId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<
+  Array<{
+    seq: number;
+    entity: string;
+    entityId: string;
+    action: string;
+    resolution: string;
+    serverTimestamp: string;
+  }>
+> {
+  const headers = await getTenantDeviceHeaders(tenantId);
+  if (!headers['x-device-token']) return [];
+  const res = await fetchFn(`/api/sync/history?tenantId=${encodeURIComponent(tenantId)}`, {
+    headers,
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as {history?: any[]};
+  return data.history || [];
 }

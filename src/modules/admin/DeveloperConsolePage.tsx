@@ -1,9 +1,8 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Building2,
-  CheckCircle2,
-  Crown,
   KeyRound,
   Lock,
   Plus,
@@ -53,7 +52,7 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
   const [newCode, setNewCode] = useState('');
   const [newName, setNewName] = useState('');
   const [newOwner, setNewOwner] = useState('');
-  const [newPlan, setNewPlan] = useState<'BASIC' | 'PRO' | 'BUSINESS'>('PRO');
+  const [newPlan, setNewPlan] = useState<'FREE' | 'BASIC' | 'PRO' | 'PREMIUM'>('PRO');
 
   // New Release form
   const [relVersion, setRelVersion] = useState('3.0.1');
@@ -242,7 +241,7 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
 
   const handleUpdateLicense = async (
     tenantId: string,
-    plan: 'BASIC' | 'PRO' | 'BUSINESS',
+    plan: 'FREE' | 'BASIC' | 'PRO' | 'PREMIUM',
     status: 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'SUSPENDED' | 'EXPIRED'
   ) => {
     if (!adminToken) return;
@@ -257,6 +256,25 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
     });
     if (res.ok) {
       showToast(`Licença de ${tenantId} actualizada (${plan} · ${status}).`, 'success');
+      await loadOverview(adminToken);
+    }
+  };
+
+  const handleToggleTenantActive = async (tenantId: string, active: boolean) => {
+    if (!adminToken) return;
+    const res = await fetch(`/api/admin/tenants/${encodeURIComponent(tenantId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({active}),
+    });
+    if (res.ok) {
+      showToast(
+        active ? `Empresa ${tenantId} activada.` : `Empresa ${tenantId} suspensa.`,
+        'success'
+      );
       await loadOverview(adminToken);
     }
   };
@@ -532,11 +550,11 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
 
         {/* KPI Cards */}
         {overview && (
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-xs text-slate-500">Mercearias Activas</p>
+              <p className="text-xs text-slate-500">Mercearias (Activas / Suspensas)</p>
               <p className="text-2xl font-bold text-slate-900 mt-1">
-                {overview.activeTenants} / {overview.tenantsCount}
+                {overview.activeTenants} / {overview.suspendedTenants ?? 0}
               </p>
             </div>
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -546,9 +564,18 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
               </p>
             </div>
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-xs text-slate-500">Pedidos de Suporte</p>
+              <p className="text-xs text-slate-500">Backups (OK / Falhas)</p>
+              <p className="text-2xl font-bold text-slate-900 mt-1">
+                {overview.backupsCompleted ?? 0} /{' '}
+                <span className={(overview.backupsFailed ?? 0) > 0 ? 'text-red-600' : 'text-slate-400'}>
+                  {overview.backupsFailed ?? 0}
+                </span>
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <p className="text-xs text-slate-500">Erros Técnicos / Suporte</p>
               <p className="text-2xl font-bold text-amber-700 mt-1">
-                {overview.pendingSupportSessions}
+                {overview.technicalErrorsCount ?? 0} / {overview.pendingSupportSessions}
               </p>
             </div>
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -564,11 +591,21 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
         {/* Tenants Table + Quick Actions */}
         {overview && (
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
-              <Building2 className="h-4 w-4 text-slate-600" />
-              <h2 className="text-sm font-semibold text-slate-900">
-                Empresas Registadas, Licenças & Canais de Actualização
-              </h2>
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Building2 className="h-4 w-4 text-slate-600" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Empresas Registadas, Licenças & Canais de Actualização
+                </h2>
+              </div>
+              {overview.planBreakdown && (
+                <div className="flex items-center gap-2 text-[11px] text-slate-600">
+                  <span>FREE: {overview.planBreakdown.FREE ?? 0}</span>
+                  <span>· BASIC: {overview.planBreakdown.BASIC ?? 0}</span>
+                  <span>· PRO: {overview.planBreakdown.PRO ?? 0}</span>
+                  <span>· PREMIUM: {overview.planBreakdown.PREMIUM ?? 0}</span>
+                </div>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -599,7 +636,10 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
                           {row.tenant.commercialName} ({row.tenant.code})
                         </button>
                         <p className="text-[11px] text-slate-500">
-                          {row.tenant.ownerName || 'Sem proprietária definida'}
+                          {row.tenant.ownerName || 'Sem proprietária definida'} ·{' '}
+                          <span className={row.tenant.active ? 'text-emerald-700' : 'text-red-600 font-semibold'}>
+                            {row.tenant.active ? 'Activa' : 'Suspensa'}
+                          </span>
                         </p>
                       </td>
                       <td className="py-3 px-4">
@@ -635,18 +675,31 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
                             onClick={() =>
                               handleUpdateLicense(row.tenant.id, 'PRO', 'ACTIVE')
                             }
-                            className="px-2.5 py-1 rounded-lg border border-emerald-300 text-emerald-700 font-semibold hover:bg-emerald-50"
+                            className="px-2 py-1 rounded-lg border border-emerald-300 text-emerald-700 font-semibold hover:bg-emerald-50"
                           >
-                            Activar PRO
+                            PRO
                           </button>
                           <button
                             type="button"
                             onClick={() =>
-                              handleUpdateLicense(row.tenant.id, 'BUSINESS', 'ACTIVE')
+                              handleUpdateLicense(row.tenant.id, 'PREMIUM', 'ACTIVE')
                             }
-                            className="px-2.5 py-1 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
+                            className="px-2 py-1 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50"
                           >
-                            BUSINESS
+                            PREMIUM
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleToggleTenantActive(row.tenant.id, !row.tenant.active)
+                            }
+                            className={`px-2 py-1 rounded-lg border font-semibold ${
+                              row.tenant.active
+                                ? 'border-red-200 text-red-700 hover:bg-red-50'
+                                : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            {row.tenant.active ? 'Suspender' : 'Activar'}
                           </button>
                         </div>
                       </td>
@@ -699,9 +752,10 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
                 onChange={(e) => setNewPlan(e.target.value as any)}
                 className="min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white"
               >
+                <option value="FREE">Plano FREE</option>
                 <option value="BASIC">Plano BASIC</option>
                 <option value="PRO">Plano PRO</option>
-                <option value="BUSINESS">Plano BUSINESS</option>
+                <option value="PREMIUM">Plano PREMIUM</option>
               </select>
             </div>
             <button
@@ -856,6 +910,33 @@ export function DeveloperConsolePage({onClose}: DeveloperConsolePageProps) {
             )}
           </form>
         </div>
+
+        {/* Global Technical Errors Monitor */}
+        {overview?.recentErrors?.length > 0 && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-red-600" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Erros Técnicos & Monitorização Global ({overview.recentErrors.length})
+              </h3>
+            </div>
+            <div className="divide-y divide-slate-100 text-xs">
+              {overview.recentErrors.slice(0, 10).map((err: any) => (
+                <div key={err.id} className="py-2 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-red-700">[{err.severity}]</span>{' '}
+                    <span className="font-mono text-slate-700">{err.source}</span>
+                    {err.tenantId ? ` (${err.tenantId})` : ''} —{' '}
+                    <span className="text-slate-600">{err.message}</span>
+                  </div>
+                  <span className="text-slate-400 shrink-0 tabular-nums">
+                    {formatDateTimeMZ(err.createdAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );

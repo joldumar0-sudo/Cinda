@@ -26,7 +26,8 @@ export async function createCustomer(
 ): Promise<Customer> {
   if (
     actor.role !== UserRole.PROPRIETARIA &&
-    !actor.permissions.canCreateCustomerOnSale
+    !actor.permissions.canCreateCustomerOnSale &&
+    !actor.permissions.canManageCustomersCredit
   ) {
     throw new Error('Sem permissão para criar clientes.');
   }
@@ -67,8 +68,8 @@ export async function updateCustomer(
   customerId: string,
   input: SaveCustomerInput
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode editar dados de clientes.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageCustomersCredit) {
+    throw new Error('Sem permissão para editar dados de clientes.');
   }
 
   const tenantId = resolveTenantId(actor);
@@ -102,8 +103,8 @@ export async function toggleCustomerActive(
   customerId: string,
   active: boolean
 ): Promise<void> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode desactivar clientes.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageCustomersCredit) {
+    throw new Error('Sem permissão para desactivar clientes.');
   }
 
   const tenantId = resolveTenantId(actor);

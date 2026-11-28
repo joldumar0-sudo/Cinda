@@ -1,8 +1,9 @@
 import express, {type NextFunction, type Request, type Response} from 'express';
 import {z} from 'zod';
 import {issueAdminSessionToken, verifyAdminSessionToken} from './crypto.ts';
-import {centralStore} from './store.ts';
-import {isSupabaseConfigured} from './supabase.ts';
+import {isSmtpConfigured} from './mailer.ts';
+import {centralStore, normalizePlan} from './store.ts';
+import {getSupabaseAdmin, isSupabaseConfigured} from './supabase.ts';
 
 interface DeviceAuthedRequest extends Request {
   device?: {
@@ -12,10 +13,112 @@ interface DeviceAuthedRequest extends Request {
   };
 }
 
+interface TenantAuthedRequest extends Request {
+  tenantAuth?: {
+    tenantId: string;
+    via: 'DEVICE' | 'SUPABASE_USER' | 'SUPPORT_ADMIN';
+    deviceId?: string;
+    authUserId?: string;
+    role?: string;
+  };
+}
+
 interface AdminAuthedRequest extends Request {
   admin?: {
     mfaVerified: boolean;
   };
+}
+
+// In-memory sliding-window IP rate limiter for authentication & registration endpoints
+function createRateLimiter(options: {windowMs: number; max: number; keyPrefix: string}) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      req.ip ||
+      'unknown';
+    const key = `${options.keyPrefix}:${ip}`;
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const timestamps = (buckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (timestamps.length >= options.max) {
+      res.status(429).json({
+        error: 'Demasiadas tentativas. Aguarde alguns momentos antes de tentar novamente.',
+      });
+      return;
+    }
+    timestamps.push(now);
+    buckets.set(key, timestamps);
+    next();
+  };
+}
+
+function extractRequestedTenantId(req: Request): string {
+  const explicit =
+    req.params.tenantId ||
+    req.query.tenantId ||
+    (req.body && typeof req.body === 'object' ? (req.body as {tenantId?: string}).tenantId : '');
+  return String(explicit || req.headers['x-tenant-id'] || '').trim();
+}
+
+async function resolveTenantAuthorization(
+  req: Request,
+  targetTenantId: string
+): Promise<TenantAuthedRequest['tenantAuth'] | null> {
+  if (!targetTenantId) return null;
+
+  // 1. Active Device Token matching targetTenantId
+  const headerTenantId = String(req.headers['x-tenant-id'] || targetTenantId).trim();
+  const deviceToken = String(req.headers['x-device-token'] || '').trim();
+  if (deviceToken && headerTenantId === targetTenantId) {
+    const dev = await centralStore.verifyDeviceToken(targetTenantId, deviceToken);
+    if (dev) {
+      return {
+        tenantId: targetTenantId,
+        via: 'DEVICE',
+        deviceId: dev.id,
+      };
+    }
+  }
+
+  // 2. Bearer token: either Supabase Auth JWT (cloud membership) or Super Admin + approved SupportSession
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+
+    // Check Super Admin token backed by active tenant-approved SupportSession
+    const adminClaims = verifyAdminSessionToken(token);
+    if (adminClaims) {
+      const hasApprovedSupport = await centralStore.hasActiveApprovedSupportSession(targetTenantId);
+      if (hasApprovedSupport) {
+        return {
+          tenantId: targetTenantId,
+          via: 'SUPPORT_ADMIN',
+          role: 'SUPER_ADMIN_SUPPORT',
+        };
+      }
+      return null;
+    }
+
+    // Check Supabase Auth JWT
+    const sb = getSupabaseAdmin();
+    if (sb) {
+      const {data, error} = await sb.auth.getUser(token);
+      if (!error && data.user) {
+        const membership = await centralStore.userHasTenantMembership(data.user.id, targetTenantId);
+        if (membership) {
+          return {
+            tenantId: targetTenantId,
+            via: 'SUPABASE_USER',
+            authUserId: data.user.id,
+            role: membership.role,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 async function requireDeviceAuth(
@@ -35,6 +138,35 @@ async function requireDeviceAuth(
     return;
   }
   req.device = {id: dev.id, tenantId: dev.tenantId, deviceName: dev.deviceName};
+  next();
+}
+
+async function requireTenantAccess(
+  req: TenantAuthedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const targetTenantId = extractRequestedTenantId(req);
+  if (!targetTenantId) {
+    res.status(400).json({error: 'tenantId é obrigatório.'});
+    return;
+  }
+
+  // Prevent mismatched header vs query/param tenantId spoofing
+  const headerTenantId = String(req.headers['x-tenant-id'] || '').trim();
+  if (headerTenantId && headerTenantId !== targetTenantId) {
+    res.status(403).json({error: 'Isolamento multiempresa: tenantId inconsistente.'});
+    return;
+  }
+
+  const authorized = await resolveTenantAuthorization(req, targetTenantId);
+  if (!authorized) {
+    res.status(401).json({
+      error: 'Acesso não autorizado para esta empresa. Registe o dispositivo ou inicie sessão.',
+    });
+    return;
+  }
+  req.tenantAuth = authorized;
   next();
 }
 
@@ -61,18 +193,139 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({limit: '15mb'}));
 
+  const authRateLimit = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 35,
+    keyPrefix: 'auth',
+  });
+  const registerRateLimit = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 25,
+    keyPrefix: 'dev_reg',
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       app: 'MERCEARIA_POS',
       version: '3.0.0',
       supabaseConfigured: isSupabaseConfigured(),
+      smtpConfigured: isSmtpConfigured(),
       timestamp: new Date().toISOString(),
     });
   });
 
   // --------------------------------------------------------------------------
-  // Admin Auth & TOTP MFA
+  // Supabase Cloud Auth (Optional — Offline PIN continues primary on terminal)
+  // --------------------------------------------------------------------------
+  app.get('/api/auth/public-config', (_req, res) => {
+    const supabaseUrl = process.env.SUPABASE_URL?.trim() || '';
+    const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim() || '';
+    res.json({
+      supabaseConfigured: isSupabaseConfigured(),
+      authBrowserConfigured: Boolean(supabaseUrl && supabaseAnonKey),
+      supabaseUrl: supabaseUrl && supabaseAnonKey ? supabaseUrl : null,
+      supabaseAnonKey: supabaseUrl && supabaseAnonKey ? supabaseAnonKey : null,
+    });
+  });
+
+  app.get('/api/auth/status', async (req, res) => {
+    const auth = req.headers.authorization || '';
+    if (!auth.startsWith('Bearer ')) {
+      res.json({authenticated: false, supabaseConfigured: isSupabaseConfigured(), memberships: []});
+      return;
+    }
+    const sb = getSupabaseAdmin();
+    if (!sb) {
+      res.json({authenticated: false, supabaseConfigured: false, memberships: []});
+      return;
+    }
+    const {data, error} = await sb.auth.getUser(auth.slice(7).trim());
+    if (error || !data.user) {
+      res.status(401).json({authenticated: false, error: 'Sessão Supabase inválida.'});
+      return;
+    }
+    const memberships = await centralStore.listMembershipsForAuthUser(data.user.id);
+    res.json({
+      authenticated: true,
+      user: {id: data.user.id, email: data.user.email},
+      memberships,
+    });
+  });
+
+  app.post('/api/auth/session', authRateLimit, async (req, res) => {
+    const schema = z.object({
+      tenantId: z.string().min(2).max(64).optional(),
+      role: z
+        .enum(['PROPRIETARIA', 'GESTOR', 'SUPERVISOR', 'CAIXA', 'ARMAZEM', 'VENDEDOR'])
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({error: 'Parâmetros de associação inválidos.'});
+      return;
+    }
+    const auth = req.headers.authorization || '';
+    if (!auth.startsWith('Bearer ')) {
+      res.status(401).json({error: 'Token Supabase em falta.'});
+      return;
+    }
+    const sb = getSupabaseAdmin();
+    if (!sb) {
+      res.status(503).json({error: 'Supabase não configurado no servidor.'});
+      return;
+    }
+    const {data, error} = await sb.auth.getUser(auth.slice(7).trim());
+    if (error || !data.user) {
+      res.status(401).json({error: 'Token Supabase inválido ou expirado.'});
+      return;
+    }
+    const memberships = await centralStore.listMembershipsForAuthUser(data.user.id);
+
+    // Bootstrap link ONLY if user has no membership yet and tenant has no memberships yet
+    if (parsed.data.tenantId && memberships.length === 0) {
+      const existingTenant = await centralStore.getTenant(parsed.data.tenantId);
+      const devToken = String(req.headers['x-device-token'] || '').trim();
+      const verifiedDevice = devToken
+        ? await centralStore.verifyDeviceToken(parsed.data.tenantId, devToken)
+        : null;
+      if (!existingTenant || verifiedDevice) {
+        const created = await centralStore.upsertCloudMembership({
+          authUserId: data.user.id,
+          email: data.user.email || '',
+          tenantId: parsed.data.tenantId,
+          role: parsed.data.role || 'PROPRIETARIA',
+        });
+        res.json({user: {id: data.user.id, email: data.user.email}, memberships: [created]});
+        return;
+      }
+    }
+
+    res.json({user: {id: data.user.id, email: data.user.email}, memberships});
+  });
+
+  app.post('/api/auth/reset-password', authRateLimit, async (req, res) => {
+    const schema = z.object({email: z.string().email()});
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Indique um endereço de email válido.'});
+      return;
+    }
+    const sb = getSupabaseAdmin();
+    if (!sb) {
+      res.status(503).json({error: 'Supabase Auth não configurado neste servidor.'});
+      return;
+    }
+    const {error} = await sb.auth.resetPasswordForEmail(parsed.data.email.trim());
+    if (error) {
+      res.status(400).json({error: error.message});
+      return;
+    }
+    res.json({ok: true, message: 'Se o email existir na plataforma, receberá instruções de recuperação.'});
+  });
+
+  // --------------------------------------------------------------------------
+  // Admin Auth & TOTP MFA (Rate Limited)
   // --------------------------------------------------------------------------
   app.get('/api/admin/bootstrap-status', async (_req, res) => {
     try {
@@ -83,7 +336,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/admin/claim', async (req, res) => {
+  app.post('/api/admin/claim', authRateLimit, async (req, res) => {
     const schema = z.object({passcode: z.string().min(8).max(128)});
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -100,7 +353,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/admin/login', async (req, res) => {
+  app.post('/api/admin/login', authRateLimit, async (req, res) => {
     const schema = z.object({
       passcode: z.string().min(1),
       totpCode: z.string().optional(),
@@ -155,9 +408,9 @@ export function createApiApp(): express.Express {
   });
 
   // --------------------------------------------------------------------------
-  // Devices Registration & Lifecycle
+  // Devices Registration & Lifecycle (Hardened Multi-Tenant Isolation)
   // --------------------------------------------------------------------------
-  app.post('/api/devices/register', async (req, res) => {
+  app.post('/api/devices/register', registerRateLimit, async (req, res) => {
     const schema = z.object({
       tenantId: z.string().min(2).max(64),
       deviceName: z.string().min(2).max(80),
@@ -171,7 +424,26 @@ export function createApiApp(): express.Express {
       res.status(400).json({error: 'Dados de registo do dispositivo inválidos.'});
       return;
     }
+
     try {
+      const existingDevices = await centralStore.listDevices(parsed.data.tenantId);
+      if (existingDevices.length > 0) {
+        // After the first device is enrolled, enrolling another device requires:
+        // active tenant device token, Supabase owner/manager membership JWT, or Super Admin token
+        const authHeader = req.headers.authorization || '';
+        const isAdmin =
+          authHeader.startsWith('Bearer ') &&
+          Boolean(verifyAdminSessionToken(authHeader.slice(7).trim()));
+        const tenantAuth = await resolveTenantAuthorization(req, parsed.data.tenantId);
+        if (!isAdmin && !tenantAuth) {
+          res.status(401).json({
+            error:
+              'Esta empresa já tem dispositivos registados. Autorize a partir de um dispositivo activo, conta Supabase da empresa ou Super Admin.',
+          });
+          return;
+        }
+      }
+
       if (parsed.data.commercialName) {
         await centralStore.ensureTenantExists(parsed.data.tenantId, {
           commercialName: parsed.data.commercialName,
@@ -186,13 +458,8 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/devices', async (req, res) => {
-    const tenantId = String(req.query.tenantId || '').trim();
-    if (!tenantId) {
-      res.status(400).json({error: 'tenantId é obrigatório.'});
-      return;
-    }
-    const devices = await centralStore.listDevices(tenantId);
+  app.get('/api/devices', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const devices = await centralStore.listDevices(req.tenantAuth!.tenantId);
     res.json({devices});
   });
 
@@ -203,26 +470,34 @@ export function createApiApp(): express.Express {
     res.json({ok: true, device: self, license});
   });
 
-  app.post('/api/devices/:deviceId/revoke', async (req, res) => {
-    const updated = await centralStore.setDeviceStatus(req.params.deviceId, 'REVOKED');
+  app.post('/api/devices/:deviceId/revoke', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const updated = await centralStore.setDeviceStatus(
+      req.params.deviceId,
+      req.tenantAuth!.tenantId,
+      'REVOKED'
+    );
     if (!updated) {
-      res.status(404).json({error: 'Dispositivo não encontrado.'});
+      res.status(404).json({error: 'Dispositivo não encontrado nesta empresa.'});
       return;
     }
     res.json({device: updated});
   });
 
-  app.post('/api/devices/:deviceId/activate', async (req, res) => {
-    const updated = await centralStore.setDeviceStatus(req.params.deviceId, 'ACTIVE');
+  app.post('/api/devices/:deviceId/activate', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const updated = await centralStore.setDeviceStatus(
+      req.params.deviceId,
+      req.tenantAuth!.tenantId,
+      'ACTIVE'
+    );
     if (!updated) {
-      res.status(404).json({error: 'Dispositivo não encontrado.'});
+      res.status(404).json({error: 'Dispositivo não encontrado nesta empresa.'});
       return;
     }
     res.json({device: updated});
   });
 
   // --------------------------------------------------------------------------
-  // Incremental Sync (Push & Pull)
+  // Incremental Sync (Push, Pull & Tenant Sync History)
   // --------------------------------------------------------------------------
   app.post('/api/sync/push', requireDeviceAuth, async (req: DeviceAuthedRequest, res) => {
     const schema = z.object({
@@ -252,8 +527,16 @@ export function createApiApp(): express.Express {
         parsed.data.operations
       );
       res.json(result);
-    } catch {
-      res.status(500).json({error: 'Erro ao processar sincronização.'});
+    } catch (err: unknown) {
+      await centralStore.recordTechnicalError({
+        tenantId: req.device!.tenantId,
+        source: 'api_sync_push',
+        severity: 'ERROR',
+        message: err instanceof Error ? err.message : 'Erro ao processar sincronização.',
+      });
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao processar sincronização.',
+      });
     }
   });
 
@@ -266,13 +549,24 @@ export function createApiApp(): express.Express {
         req.device!.id
       );
       res.json(result);
-    } catch {
+    } catch (err: unknown) {
+      await centralStore.recordTechnicalError({
+        tenantId: req.device!.tenantId,
+        source: 'api_sync_pull',
+        severity: 'ERROR',
+        message: err instanceof Error ? err.message : 'Erro ao descarregar actualizações.',
+      });
       res.status(500).json({error: 'Erro ao descarregar actualizações.'});
     }
   });
 
+  app.get('/api/sync/history', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const history = await centralStore.listSyncHistory(req.tenantAuth!.tenantId, 30);
+    res.json({history});
+  });
+
   // --------------------------------------------------------------------------
-  // Cloud Backups & Email Alert Settings
+  // Cloud Backups, Email Alerts & Notification Preferences (Tenant-Isolated)
   // --------------------------------------------------------------------------
   app.post('/api/backups/upload', requireDeviceAuth, async (req: DeviceAuthedRequest, res) => {
     const schema = z.object({
@@ -301,23 +595,16 @@ export function createApiApp(): express.Express {
     res.json({backup: {...saved, payloadJson: undefined}});
   });
 
-  app.get('/api/backups', async (req, res) => {
-    const tenantId = String(req.query.tenantId || '').trim();
-    if (!tenantId) {
-      res.status(400).json({error: 'tenantId é obrigatório.'});
-      return;
-    }
-    const backups = await centralStore.listCloudBackups(tenantId);
+  app.get('/api/backups', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const backups = await centralStore.listCloudBackups(req.tenantAuth!.tenantId);
     res.json({backups});
   });
 
-  app.get('/api/backups/:backupId/download', async (req, res) => {
-    const tenantId = String(req.query.tenantId || '').trim();
-    if (!tenantId) {
-      res.status(400).json({error: 'tenantId é obrigatório.'});
-      return;
-    }
-    const backup = await centralStore.getCloudBackupPayload(tenantId, req.params.backupId);
+  app.get('/api/backups/:backupId/download', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const backup = await centralStore.getCloudBackupPayload(
+      req.tenantAuth!.tenantId,
+      req.params.backupId
+    );
     if (!backup) {
       res.status(404).json({error: 'Backup não encontrado na nuvem.'});
       return;
@@ -325,20 +612,16 @@ export function createApiApp(): express.Express {
     res.json({backup});
   });
 
-  app.get('/api/backups/settings', async (req, res) => {
-    const tenantId = String(req.query.tenantId || '').trim();
-    if (!tenantId) {
-      res.status(400).json({error: 'tenantId é obrigatório.'});
-      return;
-    }
+  app.get('/api/backups/settings', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const tenantId = req.tenantAuth!.tenantId;
     const settings = await centralStore.getBackupSettings(tenantId);
-    const alerts = centralStore.listBackupEmailAlerts(tenantId);
-    res.json({settings, alerts});
+    const alerts = await centralStore.listBackupEmailAlerts(tenantId);
+    res.json({settings, alerts, smtpConfigured: isSmtpConfigured()});
   });
 
-  app.put('/api/backups/settings', async (req, res) => {
+  app.put('/api/backups/settings', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
     const schema = z.object({
-      tenantId: z.string().min(2),
+      tenantId: z.string().min(2).optional(),
       incrementalMinutes: z.number().int().min(1).max(120),
       dailyTime: z.string().regex(/^\d{2}:\d{2}$/),
       weeklyDay: z.number().int().min(0).max(6),
@@ -352,14 +635,15 @@ export function createApiApp(): express.Express {
     }
     const saved = await centralStore.saveBackupSettings({
       ...parsed.data,
+      tenantId: req.tenantAuth!.tenantId,
       updatedAt: new Date().toISOString(),
     });
     res.json({settings: saved});
   });
 
-  app.post('/api/backups/email-alert', async (req, res) => {
+  app.post('/api/backups/email-alert', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
     const schema = z.object({
-      tenantId: z.string().min(2),
+      tenantId: z.string().min(2).optional(),
       recipient: z.string().email(),
       subject: z.string().min(2).max(160),
       message: z.string().min(2).max(2000),
@@ -369,42 +653,113 @@ export function createApiApp(): express.Express {
       res.status(400).json({error: 'Indique um endereço de email válido.'});
       return;
     }
-    const log = await centralStore.dispatchBackupEmailAlert(parsed.data);
+    const log = await centralStore.dispatchBackupEmailAlert({
+      tenantId: req.tenantAuth!.tenantId,
+      recipient: parsed.data.recipient,
+      subject: parsed.data.subject,
+      message: parsed.data.message,
+    });
+    res.json({alert: log});
+  });
+
+  app.get('/api/notifications/settings', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const tenantId = req.tenantAuth!.tenantId;
+    const settings = await centralStore.getNotificationSettings(tenantId);
+    const logs = await centralStore.listBackupEmailAlerts(tenantId);
+    res.json({settings, logs, smtpConfigured: isSmtpConfigured()});
+  });
+
+  app.put('/api/notifications/settings', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const schema = z.object({
+      recipients: z.array(z.string().email()).max(10),
+      events: z.object({
+        backup_completed: z.boolean(),
+        backup_failed: z.boolean(),
+        sync_failed: z.boolean(),
+        low_stock: z.boolean(),
+        daily_summary: z.boolean(),
+        cash_close: z.boolean(),
+        new_device: z.boolean(),
+        suspicious_access: z.boolean(),
+        account_suspended: z.boolean(),
+        subscription_expiring: z.boolean(),
+      }),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Preferências de notificação inválidas.'});
+      return;
+    }
+    const saved = await centralStore.saveNotificationSettings({
+      tenantId: req.tenantAuth!.tenantId,
+      recipients: parsed.data.recipients,
+      events: parsed.data.events,
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({settings: saved});
+  });
+
+  app.post('/api/notifications/dispatch', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const schema = z.object({
+      eventType: z.enum([
+        'backup_completed',
+        'backup_failed',
+        'sync_failed',
+        'low_stock',
+        'daily_summary',
+        'cash_close',
+        'new_device',
+        'suspicious_access',
+        'account_suspended',
+        'subscription_expiring',
+        'manual_test',
+      ]),
+      subject: z.string().min(2).max(180),
+      message: z.string().min(2).max(4000),
+      overrideRecipients: z.array(z.string().email()).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Dados de notificação inválidos.'});
+      return;
+    }
+    const log = await centralStore.dispatchNotificationEvent({
+      tenantId: req.tenantAuth!.tenantId,
+      ...parsed.data,
+    });
     res.json({alert: log});
   });
 
   // --------------------------------------------------------------------------
   // Licensing, Releases, Feature Flags & Support Sessions (Tenant-Scoped)
   // --------------------------------------------------------------------------
-  app.get('/api/tenants/:tenantId/license', async (req, res) => {
-    const license = await centralStore.getLicense(req.params.tenantId);
+  app.get('/api/tenants/:tenantId/license', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const license = await centralStore.getLicense(req.tenantAuth!.tenantId);
     res.json({license});
   });
 
-  app.get('/api/releases/check', async (req, res) => {
-    const tenantId = String(req.query.tenantId || 'MERC_0001').trim();
-    const version = String(req.query.version || '2.0.0').trim();
+  app.get('/api/releases/check', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const version = String(req.query.version || '3.0.0').trim();
     const schemaVersion = Number.parseInt(String(req.query.schema || '3'), 10) || 3;
     const result = await centralStore.checkReleaseForTenant(
-      tenantId,
+      req.tenantAuth!.tenantId,
       version,
       schemaVersion
     );
     res.json(result);
   });
 
-  app.get('/api/tenants/:tenantId/feature-flags', async (req, res) => {
-    const flags = await centralStore.getEffectiveFeatureFlags(req.params.tenantId);
+  app.get('/api/tenants/:tenantId/feature-flags', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const flags = await centralStore.getEffectiveFeatureFlags(req.tenantAuth!.tenantId);
     res.json({flags});
   });
 
-  app.get('/api/support-sessions', (req, res) => {
-    const tenantId = req.query.tenantId ? String(req.query.tenantId).trim() : undefined;
-    const sessions = centralStore.listSupportSessions(tenantId);
+  app.get('/api/support-sessions', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
+    const sessions = await centralStore.listSupportSessions(req.tenantAuth!.tenantId);
     res.json({sessions});
   });
 
-  app.post('/api/support-sessions/:id/approve', async (req, res) => {
+  app.post('/api/support-sessions/:id/approve', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
     const schema = z.object({
       approvedByUserId: z.string().min(1),
       approvedByName: z.string().min(1),
@@ -417,6 +772,7 @@ export function createApiApp(): express.Express {
     try {
       const session = await centralStore.approveSupportSession(
         req.params.id,
+        req.tenantAuth!.tenantId,
         parsed.data.approvedByUserId,
         parsed.data.approvedByName
       );
@@ -426,9 +782,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/support-sessions/:id/revoke', async (req, res) => {
+  app.post('/api/support-sessions/:id/revoke', requireTenantAccess, async (req: TenantAuthedRequest, res) => {
     try {
-      const session = await centralStore.revokeSupportSession(req.params.id);
+      const session = await centralStore.revokeSupportSession(
+        req.params.id,
+        req.tenantAuth!.tenantId
+      );
       res.json({session});
     } catch (err: unknown) {
       res.status(404).json({error: err instanceof Error ? err.message : 'Sessão não encontrada.'});
@@ -436,14 +795,19 @@ export function createApiApp(): express.Express {
   });
 
   // --------------------------------------------------------------------------
-  // Super Admin Protected Routes
+  // Super Admin Protected Routes (Aggregate & Infrastructure Management Only)
   // --------------------------------------------------------------------------
   app.get('/api/admin/overview', requireAdminAuth, async (_req, res) => {
     const overview = await centralStore.getAdminOverview();
     const channels = centralStore.listReleaseChannels();
     const releases = centralStore.listReleases();
-    const supportSessions = centralStore.listSupportSessions();
+    const supportSessions = await centralStore.listSupportSessions();
     res.json({...overview, channels, releases, supportSessions});
+  });
+
+  app.get('/api/admin/errors', requireAdminAuth, async (_req, res) => {
+    const errors = await centralStore.listTechnicalErrors(50);
+    res.json({errors});
   });
 
   app.post('/api/admin/tenants', requireAdminAuth, async (req, res) => {
@@ -456,7 +820,7 @@ export function createApiApp(): express.Express {
       email: z.string().max(120).optional(),
       address: z.string().max(200).optional(),
       nuit: z.string().max(30).optional(),
-      plan: z.enum(['BASIC', 'PRO', 'BUSINESS']).optional(),
+      plan: z.enum(['FREE', 'BASIC', 'PRO', 'PREMIUM', 'BUSINESS']).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -476,7 +840,7 @@ export function createApiApp(): express.Express {
       const expires = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
       await centralStore.upsertLicense({
         tenantId: tenant.id,
-        plan: parsed.data.plan,
+        plan: normalizePlan(parsed.data.plan),
         status: 'ACTIVE',
         expiresAt: expires,
       });
@@ -496,17 +860,27 @@ export function createApiApp(): express.Express {
       return;
     }
     const updated = await centralStore.ensureTenantExists(req.params.tenantId, parsed.data);
+    if (parsed.data.active === false) {
+      await centralStore.dispatchNotificationEvent({
+        tenantId: req.params.tenantId,
+        eventType: 'account_suspended',
+        subject: `[MERCEARIA PRO POS · ${req.params.tenantId}] Conta Suspensa`,
+        message: 'A sua conta comercial foi suspensa pelo administrador da plataforma.',
+      }).catch(() => {});
+    }
     res.json({tenant: updated});
   });
 
   app.post('/api/admin/licenses', requireAdminAuth, async (req, res) => {
     const schema = z.object({
       tenantId: z.string().min(2),
-      plan: z.enum(['BASIC', 'PRO', 'BUSINESS']),
+      plan: z.enum(['FREE', 'BASIC', 'PRO', 'PREMIUM', 'BUSINESS']),
       status: z.enum(['TRIAL', 'ACTIVE', 'PAST_DUE', 'SUSPENDED', 'EXPIRED']),
       expiresAt: z.string().min(10),
       maxDevices: z.number().int().min(1).max(100).optional(),
       maxUsers: z.number().int().min(1).max(500).optional(),
+      maxProducts: z.number().int().min(10).max(500000).optional(),
+      storageMb: z.number().int().min(10).max(1000000).optional(),
       offlineGraceDays: z.number().int().min(1).max(90).optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -514,7 +888,10 @@ export function createApiApp(): express.Express {
       res.status(400).json({error: 'Dados de licença inválidos.'});
       return;
     }
-    const license = await centralStore.upsertLicense(parsed.data);
+    const license = await centralStore.upsertLicense({
+      ...parsed.data,
+      plan: normalizePlan(parsed.data.plan),
+    });
     res.json({license});
   });
 

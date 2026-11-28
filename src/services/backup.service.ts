@@ -838,18 +838,25 @@ export async function saveLocalBackupPolicy(
   const next = {...policy, updatedAt: new Date().toISOString()};
   await db.backupPolicies.put(next);
   try {
-    await fetchFn('/api/backups/settings', {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        tenantId: next.tenantId,
-        incrementalMinutes: next.incrementalMinutes,
-        dailyTime: next.dailyTime,
-        weeklyDay: next.weeklyDay,
-        notifyEmail: next.notifyEmail,
-        alertOnFailure: next.alertOnFailure,
-      }),
-    });
+    const dev = await getLocalDeviceConfig(next.tenantId);
+    if (dev?.deviceToken) {
+      await fetchFn('/api/backups/settings', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-tenant-id': next.tenantId,
+          'x-device-token': dev.deviceToken,
+        },
+        body: JSON.stringify({
+          tenantId: next.tenantId,
+          incrementalMinutes: next.incrementalMinutes,
+          dailyTime: next.dailyTime,
+          weeklyDay: next.weeklyDay,
+          notifyEmail: next.notifyEmail,
+          alertOnFailure: next.alertOnFailure,
+        }),
+      });
+    }
   } catch {
     // Offline: persisted locally
   }

@@ -26,8 +26,8 @@ export async function createExpense(
   actor: User,
   input: CreateExpenseInput
 ): Promise<Expense> {
-  if (actor.role !== UserRole.PROPRIETARIA) {
-    throw new Error('Apenas a Proprietária pode registar despesas.');
+  if (actor.role !== UserRole.PROPRIETARIA && !actor.permissions.canManageExpenses) {
+    throw new Error('Sem permissão para registar despesas.');
   }
   if (input.amountCents <= 0) {
     throw new Error('O valor da despesa deve ser superior a zero.');
